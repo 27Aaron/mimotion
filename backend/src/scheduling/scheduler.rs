@@ -11,7 +11,7 @@ use crate::{
     state::AppState,
     storage::models::{ScheduleRow, XiaomiAccountRow},
     storage::queries::{
-        find_account_by_id, find_active_schedules, find_schedule_by_id, find_user_by_id,
+        find_account_by_id, find_due_schedules, find_schedule_by_id, find_user_by_id,
     },
     util::now_ms,
     xiaomi::{self, AccountSyncResult, StoredXiaomiCredentials, ZeppErrorCode},
@@ -269,7 +269,7 @@ impl Scheduler {
 
 async fn enqueue_current_minute(pool: &SqlitePool, now: i64) -> Result<u64, sqlx::Error> {
     let slot = now - now.rem_euclid(60_000);
-    let schedules = find_active_schedules(pool).await?;
+    let schedules = find_due_schedules(pool, slot).await?;
     let mut enqueued = 0;
     for schedule in schedules {
         if !cron::matches_schedule(&schedule.cron_expression, &schedule.calendar_mode, slot) {
@@ -609,6 +609,9 @@ where
         .filter(|value| value > &T::default())
         .unwrap_or(fallback)
 }
+
+#[cfg(test)]
+mod tests;
 
 fn error_code_name(code: ZeppErrorCode) -> &'static str {
     match code {

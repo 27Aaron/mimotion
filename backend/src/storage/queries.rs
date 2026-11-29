@@ -92,10 +92,14 @@ pub async fn find_schedule_owned(
     .await
 }
 
-pub async fn find_active_schedules(pool: &SqlitePool) -> Result<Vec<ScheduleRow>, sqlx::Error> {
+pub async fn find_due_schedules(
+    pool: &SqlitePool,
+    due_at: i64,
+) -> Result<Vec<ScheduleRow>, sqlx::Error> {
     sqlx::query_as::<_, ScheduleRow>(&format!(
-        "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE is_active = 1 ORDER BY created_at ASC, id ASC"
+        "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE is_active = 1 AND (next_run_at IS NULL OR next_run_at <= ?) ORDER BY created_at ASC, id ASC"
     ))
+    .bind(due_at)
     .fetch_all(pool)
     .await
 }
