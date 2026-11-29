@@ -1,5 +1,5 @@
 use chinese_holiday::{Ymd, chinese_holiday};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Asia::Shanghai;
 
 const FIELD_RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
@@ -78,6 +78,42 @@ pub fn matches_schedule(expression: &str, calendar_mode: &str, timestamp_ms: i64
     }
 }
 
+const SEARCH_MINUTES: i64 = 366 * 24 * 60;
+
+struct CronMask {
+    minutes: [bool; 60],
+    hours: [bool; 24],
+    days: [bool; 32],
+    months: [bool; 13],
+    weekdays: [bool; 7],
+}
+
+impl CronMask {
+    fn compile(expression: &str) -> Option<Self> {
+        let fields = expression.split_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
+        }
+        Some(Self {
+            minutes: mask::<60>(fields[0], 0, 59),
+            hours: mask::<24>(fields[1], 0, 23),
+            days: mask::<32>(fields[2], 1, 31),
+            months: mask::<13>(fields[3], 1, 12),
+            weekdays: mask::<7>(fields[4], 0, 6),
+        })
+    }
+}
+
+fn mask<const N: usize>(field: &str, min: u32, max: u32) -> [bool; N] {
+    let mut values = [false; N];
+    for value in min..=max {
+        if matches_field(field, value) {
+            values[value as usize] = true;
+        }
+    }
+    values
+}
+
 pub fn next_occurrence(expression: &str, after_ms: i64) -> Option<i64> {
     next_occurrence_for_calendar_mode(expression, WEEKLY_CALENDAR_MODE, after_ms)
 }
@@ -87,18 +123,90 @@ pub fn next_occurrence_for_calendar_mode(
     calendar_mode: &str,
     after_ms: i64,
 ) -> Option<i64> {
-    let mut candidate = DateTime::<Utc>::from_timestamp_millis(after_ms)?
+    if !is_valid_calendar_mode(calendar_mode) {
+        return None;
+    }
+    let mask = CronMask::compile(expression)?;
+    let start = DateTime::<Utc>::from_timestamp_millis(after_ms)?
         .checked_add_signed(Duration::minutes(1))?
         .with_second(0)?
         .with_nanosecond(0)?;
+    let last_ms = start
+        .checked_add_signed(Duration::minutes(SEARCH_MINUTES - 1))?
+        .timestamp_millis();
+    let mut cursor = start.with_timezone(&Shanghai);
 
-    for _ in 0..(366 * 24 * 60) {
-        if matches_schedule(expression, calendar_mode, candidate.timestamp_millis()) {
-            return Some(candidate.timestamp_millis());
+    loop {
+        let cursor_ms = cursor.timestamp_millis();
+        if cursor_ms > last_ms {
+            return None;
         }
-        candidate = candidate.checked_add_signed(Duration::minutes(1))?;
+        if !mask.months[cursor.month() as usize] {
+            cursor = next_month_start(cursor)?;
+            continue;
+        }
+        let weekday = cursor.weekday().num_days_from_sunday() as usize;
+        let date_matches = mask.days[cursor.day() as usize] && mask.weekdays[weekday];
+        let workday_matches =
+            calendar_mode != CHINA_WORKDAY_CALENDAR_MODE || is_china_workday(cursor_ms);
+        if !date_matches || !workday_matches {
+            cursor = next_day_start(cursor)?;
+            continue;
+        }
+        if !mask.hours[cursor.hour() as usize] {
+            cursor = next_hour_start(cursor, &mask)?;
+            continue;
+        }
+        if !mask.minutes[cursor.minute() as usize] {
+            cursor = next_minute(cursor, &mask)?;
+            continue;
+        }
+        return Some(cursor_ms);
     }
-    None
+}
+
+fn next_month_start(local: DateTime<chrono_tz::Tz>) -> Option<DateTime<chrono_tz::Tz>> {
+    let (year, month) = if local.month() == 12 {
+        (local.year() + 1, 1)
+    } else {
+        (local.year(), local.month() + 1)
+    };
+    Shanghai.with_ymd_and_hms(year, month, 1, 0, 0, 0).single()
+}
+
+fn next_day_start(local: DateTime<chrono_tz::Tz>) -> Option<DateTime<chrono_tz::Tz>> {
+    let next = local.date_naive().succ_opt()?;
+    Shanghai
+        .with_ymd_and_hms(next.year(), next.month(), next.day(), 0, 0, 0)
+        .single()
+}
+
+fn next_hour_start(
+    local: DateTime<chrono_tz::Tz>,
+    mask: &CronMask,
+) -> Option<DateTime<chrono_tz::Tz>> {
+    let date = local.date_naive();
+    for hour in (local.hour() + 1)..24 {
+        if mask.hours[hour as usize] {
+            return Shanghai
+                .with_ymd_and_hms(date.year(), date.month(), date.day(), hour, 0, 0)
+                .single();
+        }
+    }
+    next_day_start(local)
+}
+
+fn next_minute(local: DateTime<chrono_tz::Tz>, mask: &CronMask) -> Option<DateTime<chrono_tz::Tz>> {
+    let date = local.date_naive();
+    let hour = local.hour();
+    for minute in (local.minute() + 1)..60 {
+        if mask.minutes[minute as usize] {
+            return Shanghai
+                .with_ymd_and_hms(date.year(), date.month(), date.day(), hour, minute, 0)
+                .single();
+        }
+    }
+    next_hour_start(local, mask)
 }
 
 fn is_china_workday(timestamp_ms: i64) -> bool {
@@ -180,6 +288,7 @@ pub fn timestamp_to_iso_or_raw(timestamp_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, TimeZone, Utc};
+    use chrono_tz::Asia::Shanghai;
 
     use super::{
         CHINA_WORKDAY_CALENDAR_MODE, matches, matches_schedule, next_occurrence,
@@ -249,6 +358,83 @@ mod tests {
                 .unwrap()
                 .to_rfc3339(),
             "2026-01-04T01:00:00+00:00"
+        );
+    }
+
+    fn shanghai(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i64 {
+        Shanghai
+            .with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn starts_at_the_next_minute_when_already_on_a_match() {
+        assert_eq!(
+            next_occurrence("0 9 * * *", shanghai(2026, 8, 31, 9, 0)),
+            Some(shanghai(2026, 9, 1, 9, 0))
+        );
+    }
+
+    #[test]
+    fn jumps_to_the_next_step_inside_the_hour() {
+        assert_eq!(
+            next_occurrence("*/15 * * * *", shanghai(2026, 8, 31, 9, 0)),
+            Some(shanghai(2026, 8, 31, 9, 15))
+        );
+    }
+
+    #[test]
+    fn skips_months_that_do_not_contain_the_day() {
+        assert_eq!(
+            next_occurrence("0 0 31 * *", shanghai(2026, 1, 31, 0, 0)),
+            Some(shanghai(2026, 3, 31, 0, 0))
+        );
+    }
+
+    #[test]
+    fn returns_none_for_a_day_that_cannot_exist() {
+        assert_eq!(
+            next_occurrence("0 0 31 2 *", shanghai(2026, 1, 1, 0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn treats_day_of_month_and_weekday_as_both_required() {
+        // 2026-06-01 is a Monday, so the 15th that is also a Monday is 2026-06-15.
+        assert_eq!(
+            next_occurrence("0 9 15 * 1", shanghai(2026, 6, 1, 0, 0)),
+            Some(shanghai(2026, 6, 15, 9, 0))
+        );
+    }
+
+    #[test]
+    fn matches_sunday_as_zero_and_never_as_seven() {
+        assert_eq!(
+            next_occurrence("0 9 * * 0", shanghai(2026, 8, 29, 9, 0)),
+            Some(shanghai(2026, 8, 30, 9, 0))
+        );
+        assert_eq!(
+            next_occurrence("0 9 * * 7", shanghai(2026, 8, 29, 9, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn includes_the_last_minute_of_the_search_window() {
+        // 2028 is a leap year, so 366 days after 2027-03-01 00:00 is
+        // 2028-03-01 00:00, the last minute the scanner checks.
+        let start = shanghai(2027, 3, 1, 0, 0);
+        assert_eq!(
+            next_occurrence("0 0 1 3 *", start),
+            Some(shanghai(2028, 3, 1, 0, 0))
+        );
+        // The next 29 February is more than 366 days away, so it is out of range.
+        assert_eq!(
+            next_occurrence("0 0 29 2 *", shanghai(2026, 3, 1, 0, 0)),
+            None
         );
     }
 }
