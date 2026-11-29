@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "mimotion"
-version = "3.0.3"
+version = "4.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
