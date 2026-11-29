@@ -3,7 +3,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 
 use crate::storage::db::apply_legacy_compatible_migrations;
 
-use super::enqueue_current_minute;
+use super::{enqueue_current_minute, prune_history};
 
 fn monday_nine_shanghai_ms() -> i64 {
     Utc.with_ymd_and_hms(2026, 8, 31, 1, 0, 0)
@@ -145,4 +145,83 @@ async fn skips_a_due_schedule_that_does_not_match_this_minute() {
 
     assert_eq!(inserted, 0);
     assert!(enqueued_ids(&pool).await.is_empty());
+}
+
+async fn insert_execution(
+    pool: &sqlx::SqlitePool,
+    id: &str,
+    status: &str,
+    at: i64,
+    finished_at: Option<i64>,
+) {
+    sqlx::query(
+        "INSERT INTO run_executions (id, schedule_id, xiaomi_account_id, scheduled_for, status, attempt, claimed_at, finished_at, created_at, updated_at) VALUES (?, 'keep', 'account-keep', ?, ?, 1, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(at)
+    .bind(status)
+    .bind(at)
+    .bind(finished_at)
+    .bind(at)
+    .bind(at)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn insert_log(pool: &sqlx::SqlitePool, id: &str, at: i64) {
+    sqlx::query(
+        "INSERT INTO run_logs (id, schedule_id, executed_at, status) VALUES (?, 'keep', ?, 'success')",
+    )
+    .bind(id)
+    .bind(at)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn drops_finished_history_before_the_cutoff_and_keeps_the_rest() {
+    let pool = pool().await;
+    insert_schedule(&pool, "keep", "0 9 * * 1", 1, None).await;
+    let cutoff = 1_000_000_i64;
+    insert_execution(&pool, "old-ok", "succeeded", cutoff - 3, Some(cutoff - 3)).await;
+    insert_execution(&pool, "old-failed", "failed", cutoff - 2, Some(cutoff - 2)).await;
+    insert_execution(
+        &pool,
+        "old-discarded",
+        "discarded",
+        cutoff - 1,
+        Some(cutoff - 1),
+    )
+    .await;
+    insert_execution(&pool, "new-ok", "succeeded", cutoff, Some(cutoff)).await;
+    insert_execution(&pool, "old-pending", "pending", cutoff - 4, None).await;
+    insert_execution(&pool, "old-running", "running", cutoff - 5, None).await;
+    insert_log(&pool, "old-log", cutoff - 1).await;
+    insert_log(&pool, "kept-log", cutoff).await;
+
+    let (logs, executions) = prune_history(&pool, cutoff).await.unwrap();
+
+    assert_eq!((logs, executions), (1, 3));
+    let mut execution_ids =
+        sqlx::query_scalar::<_, String>("SELECT id FROM run_executions ORDER BY id ASC")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    execution_ids.sort();
+    assert_eq!(
+        execution_ids,
+        vec![
+            "new-ok".to_owned(),
+            "old-pending".to_owned(),
+            "old-running".to_owned(),
+        ]
+    );
+    let mut log_ids = sqlx::query_scalar::<_, String>("SELECT id FROM run_logs ORDER BY id ASC")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    log_ids.sort();
+    assert_eq!(log_ids, vec!["kept-log".to_owned()]);
 }
