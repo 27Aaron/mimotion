@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
 
 use futures_util::future::join_all;
 use rand::RngExt;
@@ -21,10 +27,13 @@ const DEFAULT_POLL_INTERVAL_MS: u64 = 10_000;
 const DEFAULT_CONCURRENCY: usize = 3;
 const MAX_ATTEMPTS: i64 = 3;
 const STALE_EXECUTION_MS: i64 = 5 * 60 * 1000;
+const HISTORY_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+const HISTORY_PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1000;
 
 #[derive(Clone)]
 pub struct Scheduler {
     state: Arc<AppState>,
+    last_history_prune_ms: Arc<AtomicI64>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +55,10 @@ struct ExecutionResult {
 
 impl Scheduler {
     pub fn new(state: Arc<AppState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            last_history_prune_ms: Arc::new(AtomicI64::new(0)),
+        }
     }
 
     pub async fn run(self, stop: CancellationToken) {
@@ -87,14 +99,41 @@ impl Scheduler {
             }
         };
         let processed = self.process_pending(now, concurrency).await;
-        if recovered.0 != 0 || recovered.1 != 0 || enqueued != 0 || processed != 0 {
+        let pruned = self.prune_expired_history(now).await;
+        if recovered.0 != 0
+            || recovered.1 != 0
+            || enqueued != 0
+            || processed != 0
+            || pruned.0 != 0
+            || pruned.1 != 0
+        {
             tracing::info!(
                 requeued = recovered.0,
                 failed = recovered.1,
                 enqueued,
                 processed,
+                pruned_logs = pruned.0,
+                pruned_executions = pruned.1,
                 event = "scheduler_tick"
             );
+        }
+    }
+
+    async fn prune_expired_history(&self, now: i64) -> (u64, u64) {
+        let last = self.last_history_prune_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < HISTORY_PRUNE_INTERVAL_MS {
+            return (0, 0);
+        }
+        let cutoff = now.saturating_sub(HISTORY_RETENTION_MS);
+        match prune_history(&self.state.db, cutoff).await {
+            Ok(counts) => {
+                self.last_history_prune_ms.store(now, Ordering::Relaxed);
+                counts
+            }
+            Err(error) => {
+                tracing::error!(%error, event = "scheduler_prune_failed");
+                (0, 0)
+            }
         }
     }
 
@@ -265,6 +304,24 @@ impl Scheduler {
             error_code,
         }
     }
+}
+
+async fn prune_history(pool: &SqlitePool, cutoff_ms: i64) -> Result<(u64, u64), sqlx::Error> {
+    let mut transaction = pool.begin().await?;
+    let logs = sqlx::query("DELETE FROM run_logs WHERE executed_at < ?")
+        .bind(cutoff_ms)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+    let executions = sqlx::query(
+        "DELETE FROM run_executions WHERE status IN ('succeeded', 'failed', 'discarded') AND COALESCE(finished_at, scheduled_for) < ?",
+    )
+    .bind(cutoff_ms)
+    .execute(&mut *transaction)
+    .await?
+    .rows_affected();
+    transaction.commit().await?;
+    Ok((logs, executions))
 }
 
 async fn enqueue_current_minute(pool: &SqlitePool, now: i64) -> Result<u64, sqlx::Error> {
