@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useTranslations, useLocale } from "@/platform/i18n";
 import { toast } from "sonner";
 import { StatsGrid } from "@/components/dashboard/stats-grid";
@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/field";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { jsonRequest } from "@/lib/api";
+import { jsonRequest, requestErrorMessage } from "@/lib/api";
 import { formatShanghaiDateTime } from "@/lib/time/format";
 import { cn } from "@/lib/utils";
 import {
@@ -63,6 +63,8 @@ export default function AdminScreen() {
   const locale = useLocale();
   const [users, setUsers] = useState<UserRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const loadedRef = useRef(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [resetUser, setResetUser] = useState<UserRow | null>(null);
   const [newPassword, setNewPassword] = useState("");
@@ -77,8 +79,12 @@ export default function AdminScreen() {
     setLoading(true);
     try {
       setUsers(await jsonRequest<UserRow[]>("/api/admin/users"));
-    } catch {
-      /* surfaced by mutations */
+      loadedRef.current = true;
+      setLoadError("");
+    } catch (error) {
+      const message = requestErrorMessage(error, tc("requestFailed"));
+      if (loadedRef.current) toast.error(message);
+      else setLoadError(message);
     }
     setLoading(false);
   }
@@ -159,6 +165,10 @@ export default function AdminScreen() {
         {loading ? (
           <CardContent className="flex h-32 items-center justify-center text-muted-foreground">
             {tc("loading")}
+          </CardContent>
+        ) : loadError && users.length === 0 ? (
+          <CardContent className="flex h-32 items-center justify-center text-sm text-destructive" role="alert">
+            {loadError}
           </CardContent>
         ) : users.length === 0 ? (
           <CardContent className="flex h-32 items-center justify-center text-muted-foreground">

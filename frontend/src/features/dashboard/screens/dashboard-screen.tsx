@@ -11,11 +11,12 @@ import { useLocale, useTranslations } from "@/platform/i18n";
 
 import { StatsGrid } from "@/components/dashboard/stats-grid";
 import { EmptyState } from "@/components/layout/empty-state";
+import { CenteredMessage } from "@/components/layout/centered-message";
 import { PageHeader } from "@/components/layout/page-header";
 import { SectionHeading } from "@/components/layout/section-heading";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { jsonRequest } from "@/lib/api";
+import { jsonRequest, requestErrorMessage } from "@/lib/api";
 import { formatShanghaiDateTime } from "@/lib/time/format";
 
 interface DashboardData {
@@ -39,18 +40,28 @@ export default function DashboardScreen() {
   const tc = useTranslations("common");
   const locale = useLocale();
   const [data, setData] = useState<DashboardData | null>(null);
+  const [loadError, setLoadError] = useState("");
 
   useEffect(() => {
+    let cancelled = false;
     jsonRequest<DashboardData>("/api/dashboard")
-      .then((value) => setData(value))
-      .catch(() => setData(null));
-  }, []);
+      .then((value) => {
+        if (!cancelled) setData(value);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setLoadError(requestErrorMessage(error, tc("requestFailed")));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tc]);
 
   if (!data) {
     return (
-      <div className="flex min-h-64 items-center justify-center text-sm text-muted-foreground">
-        {tc("loading")}
-      </div>
+      <CenteredMessage
+        message={loadError || tc("loading")}
+        tone={loadError ? "danger" : "muted"}
+      />
     );
   }
 

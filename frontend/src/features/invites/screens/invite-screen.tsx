@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { StatsGrid } from "@/components/dashboard/stats-grid";
 import { EmptyState } from "@/components/layout/empty-state";
+import { CenteredMessage } from "@/components/layout/centered-message";
 import { PageHeader } from "@/components/layout/page-header";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -20,7 +21,7 @@ import {
   Card,
   CardContent,
 } from "@/components/ui/card";
-import { jsonRequest } from "@/lib/api";
+import { jsonRequest, requestErrorMessage } from "@/lib/api";
 import { formatShanghaiDateTime } from "@/lib/time/format";
 import { cn } from "@/lib/utils";
 
@@ -36,7 +37,9 @@ export default function InviteScreen() {
   const t = useTranslations("invite");
   const tc = useTranslations("common");
   const locale = useLocale();
-  const [codes, setCodes] = useState<InviteCode[]>([]);
+  const [codes, setCodes] = useState<InviteCode[] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const loadedRef = useRef(false);
   const [newCode, setNewCode] = useState("");
   const [loading, setLoading] = useState(false);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
@@ -50,8 +53,12 @@ export default function InviteScreen() {
   async function fetchCodes() {
     try {
       setCodes(await jsonRequest<InviteCode[]>("/api/invite"));
-    } catch {
-      /* surfaced by mutations */
+      loadedRef.current = true;
+      setLoadError("");
+    } catch (error) {
+      const message = requestErrorMessage(error, tc("requestFailed"));
+      if (loadedRef.current) toast.error(message);
+      else setLoadError(message);
     }
   }
 
@@ -59,7 +66,10 @@ export default function InviteScreen() {
     setLoading(true);
     const data = await jsonRequest<{ code: string }>("/api/invite", {
       method: "POST",
-    }).catch(() => null);
+    }).catch((error: unknown) => {
+      toast.error(requestErrorMessage(error, tc("requestFailed")));
+      return null;
+    });
     if (data) {
       setNewCode(data.code);
       fetchCodes();
@@ -86,6 +96,15 @@ export default function InviteScreen() {
     toast.success(t("toastCopied"));
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     copiedTimerRef.current = setTimeout(() => setCopiedCode(null), 2000);
+  }
+
+  if (codes === null) {
+    return (
+      <CenteredMessage
+        message={loadError || tc("loading")}
+        tone={loadError ? "danger" : "muted"}
+      />
+    );
   }
 
   const totalCodes = codes.length;
