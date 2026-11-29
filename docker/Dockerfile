@@ -14,11 +14,34 @@ COPY . .
 RUN npm run build:frontend
 
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS tools
+# Prebuilt releases. `cargo install` compiles both tools and is most of a cold tools stage.
+ARG CARGO_CHEF_VERSION=0.1.78
+ARG CARGO_ZIGBUILD_VERSION=0.24.1
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3-minimal python3-pip \
+ && apt-get install -y --no-install-recommends ca-certificates curl xz-utils python3-minimal python3-pip \
  && rm -rf /var/lib/apt/lists/* \
  && pip3 install --break-system-packages ziglang==0.14.1 \
- && cargo install --locked cargo-zigbuild cargo-chef \
+ && arch="$(dpkg --print-architecture)" \
+ && case "$arch" in \
+      amd64) \
+        chef_sha=70ef940ef90d04d122f0176fdb8d6c39069191b484a1eaa29b327370c2e1c3c0; \
+        zig_sha=32581c8e13f27a807bb244aaaac870522f5b51263c766cf77b1a99771ce9fa5c; \
+        triple=x86_64-unknown-linux-gnu ;; \
+      arm64) \
+        chef_sha=a47e13fba89c2895f5a5c3d0844acd2a5fd416eceb3a6f9dfb26e28155099f4e; \
+        zig_sha=70bb4c9cc71a6d16211b9079996e3cd588671053312adeff4d043499ed887601; \
+        triple=aarch64-unknown-linux-gnu ;; \
+      *) echo "unsupported build architecture: ${arch}" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /tmp/cargo-chef.tar.xz "https://github.com/LukeMathWalker/cargo-chef/releases/download/v${CARGO_CHEF_VERSION}/cargo-chef-${triple}.tar.xz" \
+ && printf '%s  %s\n' "$chef_sha" /tmp/cargo-chef.tar.xz | sha256sum -c - \
+ && tar -xJf /tmp/cargo-chef.tar.xz -C /tmp \
+ && install -m 755 "/tmp/cargo-chef-${triple}/cargo-chef" /usr/local/cargo/bin/cargo-chef \
+ && curl -fsSL -o /tmp/cargo-zigbuild.tar.xz "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CARGO_ZIGBUILD_VERSION}/cargo-zigbuild-${triple}.tar.xz" \
+ && printf '%s  %s\n' "$zig_sha" /tmp/cargo-zigbuild.tar.xz | sha256sum -c - \
+ && tar -xJf /tmp/cargo-zigbuild.tar.xz -C /tmp \
+ && install -m 755 "/tmp/cargo-zigbuild-${triple}/cargo-zigbuild" /usr/local/cargo/bin/cargo-zigbuild \
+ && rm -rf /tmp/cargo-chef.tar.xz /tmp/cargo-zigbuild.tar.xz "/tmp/cargo-chef-${triple}" "/tmp/cargo-zigbuild-${triple}" \
  && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
 FROM tools AS planner
