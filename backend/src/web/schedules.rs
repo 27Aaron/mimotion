@@ -131,6 +131,9 @@ pub async fn create(
             "CRON_INVALID",
         );
     };
+    if let Some(response) = daily_cron_error(&expression) {
+        return response;
+    }
     if !owned_account(&state, &user.id, &input.xiaomi_account_id).await {
         return json_error(StatusCode::NOT_FOUND, "小米账号不存在", "ACCOUNT_NOT_FOUND");
     }
@@ -218,6 +221,9 @@ pub async fn update(
             "CRON_INVALID",
         );
     };
+    if let Some(response) = daily_cron_error(&expression) {
+        return response;
+    }
     let account_id = input
         .xiaomi_account_id
         .unwrap_or(existing.xiaomi_account_id);
@@ -310,6 +316,18 @@ pub async fn delete(
         return app_error(error);
     }
     no_store(serde_json::json!({ "success": true }))
+}
+
+fn daily_cron_error(expression: &str) -> Option<Response> {
+    if cron::at_most_once_per_day(expression) {
+        None
+    } else {
+        Some(json_error(
+            StatusCode::BAD_REQUEST,
+            "Cron 表达式每天最多触发一次",
+            "CRON_TOO_FREQUENT",
+        ))
+    }
 }
 
 fn valid_step_range(min_step: i64, max_step: i64) -> bool {

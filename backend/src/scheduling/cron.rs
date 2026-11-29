@@ -114,6 +114,14 @@ fn mask<const N: usize>(field: &str, min: u32, max: u32) -> [bool; N] {
     values
 }
 
+pub fn at_most_once_per_day(expression: &str) -> bool {
+    let Some(mask) = CronMask::compile(expression) else {
+        return false;
+    };
+    mask.minutes.iter().filter(|value| **value).count() == 1
+        && mask.hours.iter().filter(|value| **value).count() == 1
+}
+
 pub fn next_occurrence(expression: &str, after_ms: i64) -> Option<i64> {
     next_occurrence_for_calendar_mode(expression, WEEKLY_CALENDAR_MODE, after_ms)
 }
@@ -291,8 +299,8 @@ mod tests {
     use chrono_tz::Asia::Shanghai;
 
     use super::{
-        CHINA_WORKDAY_CALENDAR_MODE, matches, matches_schedule, next_occurrence,
-        next_occurrence_for_calendar_mode, normalize, normalize_for_calendar_mode,
+        CHINA_WORKDAY_CALENDAR_MODE, at_most_once_per_day, matches, matches_schedule,
+        next_occurrence, next_occurrence_for_calendar_mode, normalize, normalize_for_calendar_mode,
     };
 
     #[test]
@@ -436,5 +444,33 @@ mod tests {
             next_occurrence("0 0 29 2 *", shanghai(2026, 3, 1, 0, 0)),
             None
         );
+    }
+
+    #[test]
+    fn accepts_a_single_time_of_day() {
+        for expression in [
+            "0 9 * * *",
+            "30 18 * * 0",
+            "0 9 * * 1-5",
+            "0 9 1 1 *",
+            "0-0 9 * * *",
+        ] {
+            assert!(at_most_once_per_day(expression), "{expression}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_schedule_that_can_fire_more_than_once_per_day() {
+        for expression in [
+            "* * * * *",
+            "*/10 9 * * *",
+            "0 * * * *",
+            "0 9-17 * * *",
+            "0,30 9 * * *",
+            "0 9,18 * * *",
+            "0 */2 * * *",
+        ] {
+            assert!(!at_most_once_per_day(expression), "{expression}");
+        }
     }
 }
