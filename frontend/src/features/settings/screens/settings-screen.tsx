@@ -27,9 +27,10 @@ import {
   FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
+import { CenteredMessage } from "@/components/layout/centered-message";
 import { PageHeader } from "@/components/layout/page-header";
 import { SectionHeading } from "@/components/layout/section-heading";
-import { jsonRequest } from "@/lib/api";
+import { jsonRequest, requestErrorMessage } from "@/lib/api";
 export default function SettingsScreen() {
   const t = useTranslations("settings");
   const tc = useTranslations("common");
@@ -50,6 +51,8 @@ export default function SettingsScreen() {
     telegramBotToken: "",
     telegramChatId: "",
   });
+  const [settingsReady, setSettingsReady] = useState(false);
+  const [loadError, setLoadError] = useState("");
 
   useEffect(() => {
     let mounted = true;
@@ -71,9 +74,14 @@ export default function SettingsScreen() {
           telegramChatId: data.telegramChatId || "",
         });
       })
-      .catch(() => {});
+      .catch((error: unknown) => {
+        if (mounted) setLoadError(requestErrorMessage(error, tc("requestFailed")));
+      })
+      .finally(() => {
+        if (mounted) setSettingsReady(true);
+      });
     return () => { mounted = false; };
-  }, []);
+  }, [tc]);
 
   async function handleTestPush(type: "bark" | "telegram") {
     if (type === "bark") setTestingBark(true);
@@ -146,6 +154,15 @@ export default function SettingsScreen() {
     } finally {
       setLoading(false);
     }
+  }
+
+  if (!settingsReady || loadError) {
+    return (
+      <CenteredMessage
+        message={loadError || tc("loading")}
+        tone={loadError ? "danger" : "muted"}
+      />
+    );
   }
 
   return (

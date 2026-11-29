@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { useTranslations, useLocale } from "@/platform/i18n";
 import {
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { StatsGrid } from "@/components/dashboard/stats-grid";
 import { EmptyState } from "@/components/layout/empty-state";
+import { CenteredMessage } from "@/components/layout/centered-message";
 import { PageHeader } from "@/components/layout/page-header";
 import { StepList } from "@/components/layout/step-list";
 import { XiaomiAccountDialog } from "@/features/xiaomi/components/xiaomi-account-dialog";
@@ -26,13 +27,16 @@ import {
   updateXiaomiAccount,
   type XiaomiAccount,
 } from "@/features/xiaomi/client";
+import { requestErrorMessage } from "@/lib/api";
 import { formatShanghaiDateTime } from "@/lib/time/format";
 
 export default function XiaomiScreen() {
   const t = useTranslations("xiaomi");
   const tc = useTranslations("common");
   const locale = useLocale();
-  const [accounts, setAccounts] = useState<XiaomiAccount[]>([]);
+  const [accounts, setAccounts] = useState<XiaomiAccount[] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const loadedRef = useRef(false);
   const [open, setOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -46,7 +50,15 @@ export default function XiaomiScreen() {
   }, []);
 
   async function fetchAccounts() {
-    try { setAccounts(await listXiaomiAccounts()); } catch { /* surfaced by mutations */ }
+    try {
+      setAccounts(await listXiaomiAccounts());
+      loadedRef.current = true;
+      setLoadError("");
+    } catch (error) {
+      const message = requestErrorMessage(error, tc("requestFailed"));
+      if (loadedRef.current) toast.error(message);
+      else setLoadError(message);
+    }
   }
 
   async function handleAdd(e: React.FormEvent) {
@@ -107,6 +119,15 @@ export default function XiaomiScreen() {
     } finally {
       setLoading(false);
     }
+  }
+
+  if (accounts === null) {
+    return (
+      <CenteredMessage
+        message={loadError || tc("loading")}
+        tone={loadError ? "danger" : "muted"}
+      />
+    );
   }
 
   const activeCount = accounts.filter((a) => a.status === "active").length;

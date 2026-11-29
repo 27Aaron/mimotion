@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useTranslations, useLocale } from "@/platform/i18n";
 import { toast } from "sonner";
 import {
@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { StatsGrid } from "@/components/dashboard/stats-grid";
 import { EmptyState } from "@/components/layout/empty-state";
+import { CenteredMessage } from "@/components/layout/centered-message";
 import { PageHeader } from "@/components/layout/page-header";
 import { StepList } from "@/components/layout/step-list";
 import { ScheduleFormDialog } from "@/features/schedules/components/schedule-form-dialog";
@@ -27,6 +28,7 @@ import {
   parseCron,
   type Schedule,
 } from "@/features/schedules/model";
+import { requestErrorMessage } from "@/lib/api";
 import { formatShanghaiDateTime } from "@/lib/time/format";
 import {
   createSchedule,
@@ -42,7 +44,9 @@ export default function SchedulesScreen() {
   const tc = useTranslations("common");
   const locale = useLocale();
 
-  const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [schedules, setSchedules] = useState<Schedule[] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const loadedRef = useRef(false);
   const [open, setOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -57,7 +61,15 @@ export default function SchedulesScreen() {
   }, []);
 
   async function fetchSchedules() {
-    try { setSchedules(await listSchedules()); } catch { /* surfaced by mutations */ }
+    try {
+      setSchedules(await listSchedules());
+      loadedRef.current = true;
+      setLoadError("");
+    } catch (error) {
+      const message = requestErrorMessage(error, tc("requestFailed"));
+      if (loadedRef.current) toast.error(message);
+      else setLoadError(message);
+    }
   }
 
   async function fetchAccounts() {
@@ -146,6 +158,15 @@ export default function SchedulesScreen() {
     } catch (requestError) {
       toast.error(requestError instanceof Error ? requestError.message : t("operationFailed"));
     }
+  }
+
+  if (schedules === null) {
+    return (
+      <CenteredMessage
+        message={loadError || tc("loading")}
+        tone={loadError ? "danger" : "muted"}
+      />
+    );
   }
 
   const activeCount = schedules.filter((s) => s.isActive).length;

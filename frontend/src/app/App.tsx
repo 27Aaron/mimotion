@@ -59,6 +59,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const alreadySignedIn =
+      session.user !== null &&
+      session.path !== "" &&
+      session.path !== "/login" &&
+      pagePath !== "/login";
+    if (alreadySignedIn) return;
+
     let cancelled = false;
     jsonRequest<{ user?: SessionUser }>("/api/auth/me")
       .then((data) => data.user ?? null)
@@ -70,7 +77,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [pagePath]);
+  }, [pagePath, session.path, session.user]);
 
   useEffect(() => {
     if (!sessionReady) return;
