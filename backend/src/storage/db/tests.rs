@@ -23,11 +23,19 @@ async fn applies_the_legacy_schema_and_is_idempotent() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(migration_count, 2);
+    assert_eq!(migration_count, 3);
 
     let calendar_mode =
         sqlx::query_scalar::<_, String>("SELECT calendar_mode FROM schedules LIMIT 1")
             .fetch_optional(&pool)
             .await;
     assert!(calendar_mode.is_ok());
+
+    let due_index = sqlx::query(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'schedules_due_idx'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(due_index.get::<String, _>("name"), "schedules_due_idx");
 }

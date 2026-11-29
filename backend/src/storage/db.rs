@@ -19,6 +19,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0001_schedule_calendar_mode.sql",
         include_str!("../../migrations/0001_schedule_calendar_mode.sql"),
     ),
+    (
+        "0002_schedule_due_index.sql",
+        include_str!("../../migrations/0002_schedule_due_index.sql"),
+    ),
 ];
 
 pub async fn connect_and_migrate(config: &Config) -> anyhow::Result<sqlx::SqlitePool> {
@@ -82,7 +86,9 @@ pub async fn initialize_admin(config: &Config, pool: &sqlx::SqlitePool) -> anyho
     Ok(())
 }
 
-async fn apply_legacy_compatible_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
+pub(crate) async fn apply_legacy_compatible_migrations(
+    pool: &sqlx::SqlitePool,
+) -> anyhow::Result<()> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _mimotion_migrations (name TEXT PRIMARY KEY, hash TEXT NOT NULL, applied_at INTEGER NOT NULL)",
     )
