@@ -3,7 +3,10 @@ use sqlx::sqlite::SqlitePoolOptions;
 
 use crate::storage::db::apply_legacy_compatible_migrations;
 
-use super::{enqueue_current_minute, prune_history};
+use super::{
+    ClaimedExecution, Completion, MAX_ATTEMPTS, STALE_EXECUTION_MS, enqueue_current_minute,
+    finish_success_or_failure, prune_history, recover_stale,
+};
 
 fn monday_nine_shanghai_ms() -> i64 {
     Utc.with_ymd_and_hms(2026, 8, 31, 1, 0, 0)
@@ -224,4 +227,108 @@ async fn drops_finished_history_before_the_cutoff_and_keeps_the_rest() {
         .unwrap();
     log_ids.sort();
     assert_eq!(log_ids, vec!["kept-log".to_owned()]);
+}
+
+#[tokio::test]
+async fn stale_attempt_cannot_finalize_or_write_duplicate_logs() {
+    let pool = pool().await;
+    let now = monday_nine_shanghai_ms();
+    insert_schedule(&pool, "race", "0 9 * * 1", 1, Some(now)).await;
+
+    sqlx::query(
+        "INSERT INTO run_executions (id, schedule_id, xiaomi_account_id, scheduled_for, status, attempt, claimed_at, started_at, created_at, updated_at) VALUES ('exec-1', 'race', 'account-race', ?, 'running', 2, ?, ?, ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let schedule = crate::storage::queries::find_schedule_by_id(&pool, "race")
+        .await
+        .unwrap()
+        .unwrap();
+    let account = crate::storage::queries::find_account_by_id(&pool, "account-race")
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_execution = ClaimedExecution {
+        id: "exec-1".to_owned(),
+        schedule_id: "race".to_owned(),
+        xiaomi_account_id: "account-race".to_owned(),
+        attempt: 1,
+        target_step: Some(1200),
+    };
+
+    let finalized = finish_success_or_failure(
+        &pool,
+        &stale_execution,
+        &schedule,
+        &account,
+        Completion {
+            status: "succeeded",
+            step: 1200,
+            now: now + 1000,
+            next_run_at: Some(now + 7 * 24 * 60 * 60 * 1000),
+            error_code: None,
+            error_message: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(!finalized);
+    let status =
+        sqlx::query_scalar::<_, String>("SELECT status FROM run_executions WHERE id = 'exec-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "running");
+    let log_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM run_logs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(log_count, 0);
+}
+
+#[tokio::test]
+async fn recover_stale_advances_next_run_and_logs_timeout_at_max_attempts() {
+    let pool = pool().await;
+    let slot = monday_nine_shanghai_ms();
+    insert_schedule(&pool, "timeout", "0 9 * * 1", 1, Some(slot)).await;
+
+    sqlx::query(
+        "INSERT INTO run_executions (id, schedule_id, xiaomi_account_id, scheduled_for, status, attempt, claimed_at, started_at, created_at, updated_at) VALUES ('exec-timeout', 'timeout', 'account-timeout', ?, 'running', ?, ?, ?, ?, ?)",
+    )
+    .bind(slot)
+    .bind(MAX_ATTEMPTS)
+    .bind(slot)
+    .bind(slot)
+    .bind(slot)
+    .bind(slot)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let recovery_now = slot + STALE_EXECUTION_MS + 1000;
+    let (requeued, failed) = recover_stale(&pool, recovery_now).await.unwrap();
+
+    assert_eq!((requeued, failed), (0, 1));
+    let log_status = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM run_logs WHERE schedule_id = 'timeout'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(log_status, "failed");
+    let next_run_at = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT next_run_at FROM schedules WHERE id = 'timeout'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(next_run_at.is_some_and(|next| next > recovery_now));
 }

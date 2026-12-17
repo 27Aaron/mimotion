@@ -1,4 +1,7 @@
-use std::net::IpAddr;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use serde::Serialize;
@@ -60,16 +63,24 @@ pub async fn get_user_secrets(
     decrypt_user_secrets(config, &row)
 }
 
+const MAX_BARK_URL_LEN: usize = 2048;
+
 pub async fn send_bark(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     url: &str,
     message: &PushMessage<'_>,
 ) -> anyhow::Result<()> {
-    if !is_safe_bark_target(url).await {
+    let Some((parsed_url, host, addrs)) = resolve_safe_bark_target(url).await else {
         bail!("Bark URL 不安全或格式无效");
-    }
-    let response = client
-        .post(url)
+    };
+    let pinned_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .resolve_to_addrs(&host, &addrs)
+        .build()
+        .context("创建 Bark HTTP 客户端失败")?;
+    let response = pinned_client
+        .post(parsed_url)
         .json(&serde_json::json!({
             "title": message.title,
             "subtitle": message.subtitle,
@@ -87,13 +98,30 @@ pub async fn send_bark(
     Ok(())
 }
 
+pub fn is_valid_telegram_bot_token(token: &str) -> bool {
+    if token.is_empty() || token.len() > 128 {
+        return false;
+    }
+    let Some((bot_id, secret)) = token.split_once(':') else {
+        return false;
+    };
+    !bot_id.is_empty()
+        && bot_id.bytes().all(|byte| byte.is_ascii_digit())
+        && !secret.is_empty()
+        && secret
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
 pub async fn send_telegram(
     client: &reqwest::Client,
     bot_token: &str,
     chat_id: &str,
     message: &PushMessage<'_>,
 ) -> anyhow::Result<()> {
-    if bot_token.is_empty() || bot_token.len() > 128 || chat_id.is_empty() || chat_id.len() > 64 {
+    let bot_token = bot_token.trim();
+    let chat_id = chat_id.trim();
+    if !is_valid_telegram_bot_token(bot_token) || chat_id.is_empty() || chat_id.len() > 64 {
         bail!("Telegram 配置无效");
     }
     let text = format_telegram_message(message);
@@ -104,7 +132,7 @@ pub async fn send_telegram(
         .json(&serde_json::json!({
             "chat_id": chat_id,
             "text": text,
-            "parse_mode": "Markdown",
+            "parse_mode": "MarkdownV2",
         }))
         .send()
         .await
@@ -128,35 +156,46 @@ pub async fn send_telegram(
 }
 
 pub async fn is_safe_bark_target(value: &str) -> bool {
-    let Ok(url) = Url::parse(value) else {
-        return false;
-    };
+    resolve_safe_bark_target(value).await.is_some()
+}
+
+async fn resolve_safe_bark_target(value: &str) -> Option<(Url, String, Vec<SocketAddr>)> {
+    if value.is_empty() || value.len() > MAX_BARK_URL_LEN {
+        return None;
+    }
+    let url = Url::parse(value).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return false;
+        return None;
     }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let normalized = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if normalized == "localhost"
+    let host = url.host_str()?.to_owned();
+    let normalized = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
         || normalized.ends_with(".localhost")
         || normalized.ends_with(".local")
     {
-        return false;
+        return None;
     }
+    let port = url.port_or_known_default()?;
     if let Ok(address) = normalized.parse::<IpAddr>() {
-        return is_public_address(address);
+        return is_public_address(address)
+            .then(|| (url, normalized, vec![SocketAddr::new(address, port)]));
     }
 
-    let port = url.port_or_known_default().unwrap_or(443);
-    let Ok(addresses) = lookup_host((normalized.as_str(), port)).await else {
-        return false;
-    };
-    let addresses = addresses.map(|address| address.ip()).collect::<Vec<_>>();
-    !addresses.is_empty() && addresses.into_iter().all(is_public_address)
+    let addresses = lookup_host((normalized.as_str(), port))
+        .await
+        .ok()?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() || !addresses.iter().all(|addr| is_public_address(addr.ip())) {
+        return None;
+    }
+    Some((url, host, addresses))
 }
 
 fn decrypt_secret(
@@ -173,40 +212,64 @@ fn decrypt_secret(
 
 fn is_public_address(address: IpAddr) -> bool {
     match address {
-        IpAddr::V4(address) => {
-            !address.is_private()
-                && !address.is_loopback()
-                && !address.is_link_local()
-                && !address.is_unspecified()
-                && !address.is_broadcast()
-                && !address.is_multicast()
-                && !is_carrier_grade_v4(address)
-                && !is_documentation_v4(address)
-                && !is_benchmark_v4(address)
-        }
-        IpAddr::V6(address) => {
-            !address.is_loopback()
-                && !address.is_unspecified()
-                && !address.is_multicast()
-                && !address.is_unique_local()
-                && !address.is_unicast_link_local()
-        }
+        IpAddr::V4(address) => is_public_v4(address),
+        IpAddr::V6(address) => is_public_v6(address),
     }
 }
 
-fn is_carrier_grade_v4(address: std::net::Ipv4Addr) -> bool {
+fn is_public_v4(address: Ipv4Addr) -> bool {
+    let octets = address.octets();
+    octets[0] != 0
+        && octets[0] < 240
+        && !address.is_private()
+        && !address.is_loopback()
+        && !address.is_link_local()
+        && !address.is_unspecified()
+        && !address.is_broadcast()
+        && !address.is_multicast()
+        && !is_carrier_grade_v4(address)
+        && !is_documentation_v4(address)
+        && !is_benchmark_v4(address)
+}
+
+fn is_public_v6(address: Ipv6Addr) -> bool {
+    if let Some(mapped) = address.to_ipv4_mapped() {
+        return is_public_v4(mapped);
+    }
+    let segments = address.segments();
+    let is_ipv4_compatible = segments[0..6] == [0, 0, 0, 0, 0, 0];
+    let is_nat64 =
+        (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0])
+            || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001);
+    let is_discard = segments[0] == 0x0100 && segments[1..4] == [0, 0, 0];
+    let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+    let is_site_local = (segments[0] & 0xffc0) == 0xfec0;
+
+    !address.is_loopback()
+        && !address.is_unspecified()
+        && !address.is_multicast()
+        && !address.is_unique_local()
+        && !address.is_unicast_link_local()
+        && !is_ipv4_compatible
+        && !is_nat64
+        && !is_discard
+        && !is_documentation
+        && !is_site_local
+}
+
+fn is_carrier_grade_v4(address: Ipv4Addr) -> bool {
     let octets = address.octets();
     octets[0] == 100 && (64..=127).contains(&octets[1])
 }
 
-fn is_documentation_v4(address: std::net::Ipv4Addr) -> bool {
+fn is_documentation_v4(address: Ipv4Addr) -> bool {
     let octets = address.octets();
     (octets[0] == 192 && octets[1] == 0 && (octets[2] == 0 || octets[2] == 2))
-        || (octets[0] == 198 && (51..=52).contains(&octets[1]))
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
         || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
 }
 
-fn is_benchmark_v4(address: std::net::Ipv4Addr) -> bool {
+fn is_benchmark_v4(address: Ipv4Addr) -> bool {
     let octets = address.octets();
     octets[0] == 198 && (18..=19).contains(&octets[1])
 }
@@ -217,7 +280,8 @@ fn escape_markdown(value: &str) -> String {
         .flat_map(|character| {
             if matches!(
                 character,
-                '_' | '*'
+                '\\' | '_'
+                    | '*'
                     | '['
                     | ']'
                     | '('

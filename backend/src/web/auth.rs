@@ -110,7 +110,8 @@ pub async fn register(
     headers: HeaderMap,
     Json(input): Json<RegisterRequest>,
 ) -> Response {
-    if input.username.len() < 2 || input.username.len() > 32 {
+    let username = input.username.trim().to_owned();
+    if username.len() < 2 || username.len() > 32 {
         return json_error(
             StatusCode::BAD_REQUEST,
             "用户名长度需在 2-32 之间",
@@ -118,7 +119,7 @@ pub async fn register(
         );
     }
     if input.password.len() < 8
-        || input.password.len() > 128
+        || input.password.len() > 72
         || !input
             .password
             .chars()
@@ -127,11 +128,12 @@ pub async fn register(
     {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "密码需包含字母和数字",
+            "密码需 8-72 位，包含字母和数字",
             "PASSWORD_COMPLEXITY",
         );
     }
-    if !is_invite_code(&input.invite_code) {
+    let invite_code = input.invite_code.trim().to_ascii_uppercase();
+    if !is_invite_code(&invite_code) {
         return json_error(StatusCode::BAD_REQUEST, "邀请码无效", "INVALID_CODE");
     }
 
@@ -148,14 +150,32 @@ pub async fn register(
         return response;
     }
 
+    // Pre-check invite code before spending CPU on bcrypt hashing.
+    match sqlx::query("SELECT used_by FROM invite_codes WHERE code = ? LIMIT 1")
+        .bind(&invite_code)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(row)) => {
+            let used_by: Option<String> = match row.try_get("used_by") {
+                Ok(value) => value,
+                Err(error) => return app_error(error),
+            };
+            if used_by.is_some() {
+                return json_error(StatusCode::BAD_REQUEST, "邀请码已使用", "CODE_USED");
+            }
+        }
+        Ok(None) => return json_error(StatusCode::BAD_REQUEST, "邀请码无效", "INVALID_CODE"),
+        Err(error) => return app_error(error),
+    }
+
     let now = now_ms();
     let password_hash = match auth::hash_password(input.password).await {
         Ok(value) => value,
         Err(error) => return app_error(error),
     };
     let user_id = uuid::Uuid::new_v4().to_string();
-    let invite_code = input.invite_code.to_ascii_uppercase();
-    let mut transaction = match state.db.begin().await {
+    let mut transaction = match state.db.begin_with("BEGIN IMMEDIATE").await {
         Ok(transaction) => transaction,
         Err(error) => return app_error(error),
     };
@@ -178,7 +198,7 @@ pub async fn register(
     }
 
     let username_exists = match sqlx::query("SELECT 1 FROM users WHERE username = ? LIMIT 1")
-        .bind(&input.username)
+        .bind(&username)
         .fetch_optional(&mut *transaction)
         .await
     {
@@ -193,13 +213,19 @@ pub async fn register(
         "INSERT INTO users (id, username, password_hash, is_admin, locale, created_at, updated_at) VALUES (?, ?, ?, 0, 'zh', ?, ?)",
     )
     .bind(&user_id)
-    .bind(&input.username)
+    .bind(&username)
     .bind(&password_hash)
     .bind(now)
     .bind(now)
     .execute(&mut *transaction)
     .await
     {
+        if error
+            .as_database_error()
+            .is_some_and(|db_error| db_error.is_unique_violation())
+        {
+            return json_error(StatusCode::BAD_REQUEST, "用户名已被使用", "USERNAME_TAKEN");
+        }
         return app_error(error);
     }
 
@@ -227,7 +253,7 @@ pub async fn register(
 
     let user = crate::storage::models::UserRow {
         id: user_id.clone(),
-        username: input.username.clone(),
+        username: username.clone(),
         password_hash,
         is_admin: Some(0),
         locale: Some("zh".to_owned()),
@@ -246,7 +272,7 @@ pub async fn register(
     let response = no_store(SessionResponse {
         user: SessionUser {
             id: user_id,
-            username: input.username,
+            username,
             is_admin: false,
         },
     });

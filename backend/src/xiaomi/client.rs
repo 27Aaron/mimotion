@@ -45,12 +45,19 @@ pub fn build_set_steps_request(
         device_id
     };
 
+    let encoded_user_id: String =
+        url::form_urlencoded::byte_serialize(xiaomi_user_id.as_bytes()).collect();
+    let encoded_device_id: String =
+        url::form_urlencoded::byte_serialize(device_id.as_bytes()).collect();
+    let encoded_request_id: String =
+        url::form_urlencoded::byte_serialize(request_id.as_bytes()).collect();
+
     (
         format!(
-            "https://api-mifit-cn.huami.com/v1/data/band_data.json?&t={timestamp}&r={request_id}"
+            "https://api-mifit-cn.huami.com/v1/data/band_data.json?&t={timestamp}&r={encoded_request_id}"
         ),
         format!(
-            "userid={xiaomi_user_id}&last_sync_data_time={last_sync_time}&device_type=0&last_deviceid={device_id}&data_json={data_json}"
+            "userid={encoded_user_id}&last_sync_data_time={last_sync_time}&device_type=0&last_deviceid={encoded_device_id}&data_json={data_json}"
         ),
     )
 }
@@ -103,12 +110,21 @@ pub async fn set_steps(
 
     let response_data = match response.json::<Value>().await {
         Ok(value) => value,
-        Err(_) => {
+        Err(error) => {
+            let is_transport = error.is_timeout() || error.is_body();
             return SetStepResult {
                 success: false,
-                error: Some("Zepp 返回了无法解析的响应".to_owned()),
-                error_code: Some(ZeppErrorCode::ProtocolError),
-                retryable: false,
+                error: Some(if is_transport {
+                    format!("读取 Zepp 响应失败: {error}")
+                } else {
+                    "Zepp 返回了无法解析的响应".to_owned()
+                }),
+                error_code: Some(if is_transport {
+                    ZeppErrorCode::NetworkError
+                } else {
+                    ZeppErrorCode::ProtocolError
+                }),
+                retryable: is_transport,
             };
         }
     };
@@ -165,8 +181,16 @@ fn classify_http_failure(status: u16, response_text: &str) -> SetStepResult {
 
 fn classify_vendor_failure(message: Option<&str>, response_data: &Value) -> SetStepResult {
     let normalized = message.unwrap_or_default().to_ascii_lowercase();
-    let token_expired =
-        normalized.contains("token") || normalized.contains("auth") || normalized.contains("0104");
+    let code_is_expired = response_data.get("code").is_some_and(|code| match code {
+        Value::String(s) => s.contains("0104"),
+        Value::Number(n) => n.as_u64() == Some(104),
+        _ => false,
+    });
+    let token_expired = code_is_expired
+        || normalized.contains("token")
+        || normalized.contains("auth")
+        || normalized.contains("0104")
+        || normalized.contains("登录失效");
     let fallback = serde_json::to_string(response_data).unwrap_or_default();
     let detail = message
         .map(str::to_owned)

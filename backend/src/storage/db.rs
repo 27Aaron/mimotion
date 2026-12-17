@@ -46,8 +46,7 @@ pub async fn connect_and_migrate(config: &Config) -> anyhow::Result<sqlx::Sqlite
 
 pub async fn initialize_admin(config: &Config, pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
     let existing =
-        sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE username = ? LIMIT 1")
-            .bind(&config.admin_username)
+        sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE is_admin = 1 LIMIT 1")
             .fetch_optional(pool)
             .await?;
 

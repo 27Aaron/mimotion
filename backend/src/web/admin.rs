@@ -98,7 +98,7 @@ pub async fn reset_password(
         );
     }
     if input.new_password.len() < 8
-        || input.new_password.len() > 128
+        || input.new_password.len() > 72
         || !input
             .new_password
             .chars()
@@ -107,7 +107,7 @@ pub async fn reset_password(
     {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "密码需 8 位以上，包含字母和数字",
+            "密码需 8-72 位，包含字母和数字",
             "PASSWORD_INVALID",
         );
     }
@@ -166,9 +166,8 @@ pub async fn delete(
     for statement in [
         "DELETE FROM schedules WHERE user_id = ?",
         "DELETE FROM xiaomi_accounts WHERE user_id = ?",
-        "UPDATE invite_codes SET used_by = NULL WHERE used_by = ?",
+        "DELETE FROM invite_codes WHERE used_by = ?",
         "DELETE FROM invite_codes WHERE created_by = ?",
-        "DELETE FROM users WHERE id = ?",
     ] {
         if let Err(error) = sqlx::query(statement)
             .bind(&user_id)
@@ -177,6 +176,17 @@ pub async fn delete(
         {
             return app_error(error);
         }
+    }
+    let deleted = match sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(&user_id)
+        .execute(&mut *transaction)
+        .await
+    {
+        Ok(result) => result.rows_affected(),
+        Err(error) => return app_error(error),
+    };
+    if deleted != 1 {
+        return json_error(StatusCode::NOT_FOUND, "用户不存在", "USER_NOT_FOUND");
     }
     if let Err(error) = transaction.commit().await {
         return app_error(error);

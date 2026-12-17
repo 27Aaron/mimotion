@@ -1,6 +1,8 @@
 use sqlx::{Row, sqlite::SqlitePoolOptions};
 
-use super::apply_legacy_compatible_migrations;
+use crate::config::Config;
+
+use super::{apply_legacy_compatible_migrations, initialize_admin};
 
 #[tokio::test]
 async fn applies_the_legacy_schema_and_is_idempotent() {
@@ -38,4 +40,37 @@ async fn applies_the_legacy_schema_and_is_idempotent() {
     .await
     .unwrap();
     assert_eq!(due_index.get::<String, _>("name"), "schedules_due_idx");
+}
+
+#[tokio::test]
+async fn initialize_admin_does_not_recreate_default_admin_after_rename() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    apply_legacy_compatible_migrations(&pool).await.unwrap();
+
+    let config = Config {
+        web_bind_address: "127.0.0.1:3000".parse().unwrap(),
+        database_path: "data/test.db".into(),
+        jwt_secret: "a".repeat(64),
+        encryption_key: "b".repeat(64),
+        admin_username: "admin".into(),
+        admin_password: "password".into(),
+    };
+
+    initialize_admin(&config, &pool).await.unwrap();
+    sqlx::query("UPDATE users SET username = 'renamed_admin' WHERE username = 'admin'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    initialize_admin(&config, &pool).await.unwrap();
+
+    let usernames = sqlx::query_scalar::<_, String>("SELECT username FROM users")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(usernames, vec!["renamed_admin".to_owned()]);
 }

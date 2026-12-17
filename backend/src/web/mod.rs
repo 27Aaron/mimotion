@@ -116,18 +116,12 @@ async fn health(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn static_or_not_found(method: Method, uri: Uri) -> Response {
-    if !matches!(method, Method::GET | Method::HEAD) {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    if uri.path().starts_with("/api/") {
+        return common::json_error(StatusCode::NOT_FOUND, "API 路由不存在", "NOT_FOUND");
     }
 
-    if uri.path().starts_with("/api/") {
-        return (
-            StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({
-                "error": { "code": "NOT_FOUND", "message": "API 路由不存在" }
-            })),
-        )
-            .into_response();
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
 
     let requested = uri.path().trim_start_matches('/');
@@ -155,8 +149,10 @@ async fn static_or_not_found(method: Method, uri: Uri) -> Response {
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let cache_control = if asset_path == "index.html" {
         HeaderValue::from_static("no-cache")
-    } else {
+    } else if asset_path.starts_with("assets/") {
         HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else {
+        HeaderValue::from_static("public, max-age=3600")
     };
     let body = if method == Method::HEAD {
         Body::empty()

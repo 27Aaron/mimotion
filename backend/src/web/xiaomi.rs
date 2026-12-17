@@ -167,7 +167,7 @@ pub async fn create(
     };
     let now = now_ms();
     let id = uuid::Uuid::new_v4().to_string();
-    let final_nickname = nickname.unwrap_or_else(|| input.account.trim().to_owned());
+    let final_nickname = nickname.unwrap_or_else(|| truncate_utf8_bytes(input.account.trim(), 64));
     if let Err(error) = sqlx::query(
         "INSERT INTO xiaomi_accounts (id, user_id, xiaomi_user_id, account, token_data, token_iv, login_token_data, login_token_iv, password_data, password_iv, device_id, nickname, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
     )
@@ -240,24 +240,9 @@ pub async fn update(
         );
     }
 
-    let mut account = existing.account.clone();
-    let mut xiaomi_user_id = existing.xiaomi_user_id.clone();
-    let mut token_data = Some(existing.token_data.clone());
-    let mut token_iv = existing.token_iv.clone();
-    let mut login_token_data = existing.login_token_data.clone();
-    let mut login_token_iv = existing.login_token_iv.clone();
-    let mut password_data = existing.password_data.clone();
-    let mut password_iv = existing.password_iv.clone();
-    let mut device_id = existing.device_id.clone();
-    let mut status = input.status.unwrap_or_else(|| {
-        existing
-            .status
-            .clone()
-            .unwrap_or_else(|| "active".to_owned())
-    });
-    let mut last_error = existing.last_error.clone();
-
-    if let (Some(new_account), Some(new_password)) = (input.account, input.password) {
+    let now = now_ms();
+    let affected = if let (Some(new_account), Some(new_password)) = (input.account, input.password)
+    {
         if new_account.trim().is_empty()
             || new_account.len() > 128
             || new_password.is_empty()
@@ -293,42 +278,54 @@ pub async fn update(
             Ok(value) => value,
             Err(response) => return response,
         };
-        account = Some(new_account.trim().to_owned());
-        xiaomi_user_id = login.user_id;
-        token_data = Some(encrypted.token_data);
-        token_iv = Some(encrypted.token_iv);
-        login_token_data = encrypted.login_token_data;
-        login_token_iv = encrypted.login_token_iv;
-        password_data = encrypted.password_data;
-        password_iv = encrypted.password_iv;
-        device_id = login.device_id;
-        status = "active".to_owned();
-        last_error = None;
-    }
-
-    let now = now_ms();
-    if let Err(error) = sqlx::query(
-        "UPDATE xiaomi_accounts SET xiaomi_user_id = ?, account = ?, token_data = ?, token_iv = ?, login_token_data = ?, login_token_iv = ?, password_data = ?, password_iv = ?, device_id = ?, nickname = ?, status = ?, last_error = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-    )
-    .bind(xiaomi_user_id)
-    .bind(account)
-    .bind(token_data)
-    .bind(token_iv)
-    .bind(login_token_data)
-    .bind(login_token_iv)
-    .bind(password_data)
-    .bind(password_iv)
-    .bind(device_id)
-    .bind(nickname)
-    .bind(status)
-    .bind(last_error)
-    .bind(now)
-    .bind(id)
-    .bind(user.id)
-    .execute(&state.db)
-    .await
-    {
-        return app_error(error);
+        match sqlx::query(
+            "UPDATE xiaomi_accounts SET xiaomi_user_id = ?, account = ?, token_data = ?, token_iv = ?, login_token_data = ?, login_token_iv = ?, password_data = ?, password_iv = ?, device_id = ?, nickname = ?, status = 'active', last_error = NULL, updated_at = ? WHERE id = ? AND user_id = ?",
+        )
+        .bind(login.user_id)
+        .bind(new_account.trim())
+        .bind(encrypted.token_data)
+        .bind(encrypted.token_iv)
+        .bind(encrypted.login_token_data)
+        .bind(encrypted.login_token_iv)
+        .bind(encrypted.password_data)
+        .bind(encrypted.password_iv)
+        .bind(login.device_id)
+        .bind(nickname)
+        .bind(now)
+        .bind(&id)
+        .bind(&user.id)
+        .execute(&state.db)
+        .await
+        {
+            Ok(result) => result.rows_affected(),
+            Err(error) => return app_error(error),
+        }
+    } else {
+        let clear_last_error = input.status.as_deref() == Some("active");
+        let status = input.status.unwrap_or_else(|| {
+            existing
+                .status
+                .clone()
+                .unwrap_or_else(|| "active".to_owned())
+        });
+        match sqlx::query(
+            "UPDATE xiaomi_accounts SET nickname = ?, status = ?, last_error = CASE WHEN ? THEN NULL ELSE last_error END, updated_at = ? WHERE id = ? AND user_id = ?",
+        )
+        .bind(nickname)
+        .bind(status)
+        .bind(clear_last_error)
+        .bind(now)
+        .bind(&id)
+        .bind(&user.id)
+        .execute(&state.db)
+        .await
+        {
+            Ok(result) => result.rows_affected(),
+            Err(error) => return app_error(error),
+        }
+    };
+    if affected != 1 {
+        return json_error(StatusCode::NOT_FOUND, "小米账号不存在", "ACCOUNT_NOT_FOUND");
     }
     no_store(serde_json::json!({ "success": true }))
 }
@@ -416,4 +413,15 @@ fn encrypt_credentials(
         password_data: Some(password_data),
         password_iv: Some(password_iv),
     })
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
 }
