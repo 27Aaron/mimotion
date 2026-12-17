@@ -9,7 +9,7 @@ English | [中文](README_CN.md)
 [![CI](https://github.com/27Aaron/mimotion/actions/workflows/check.yml/badge.svg)](https://github.com/27Aaron/mimotion/actions/workflows/check.yml)
 [![Release](https://img.shields.io/github/v/release/27Aaron/mimotion)](https://github.com/27Aaron/mimotion/releases)
 [![Docker Image](https://img.shields.io/badge/docker-ghcr.io%2F27Aaron%2Fmimotion-2496ED?logo=docker&logoColor=white)](https://github.com/27Aaron/mimotion/pkgs/container/mimotion)
-[![Rust Version](https://img.shields.io/badge/rust-1.96%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust Version](https://img.shields.io/badge/rust-1.99%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
 </div>
 

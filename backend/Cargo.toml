@@ -2,7 +2,7 @@
 name = "mimotion"
 version = "4.0.1"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.99"
 build = "build.rs"
 description = "MiMotion Xiaomi/Zepp auto step sync service"
 license = "WTFPL"
@@ -27,7 +27,7 @@ cipher = "0.5"
 cbc = "0.2"
 dotenvy = "0.15"
 futures-util = "0.3"
-jsonwebtoken = { version = "11.1", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
 hex = "0.4"
 mime_guess = "2.0"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
@@ -36,7 +36,7 @@ rust-embed = { version = "8.7", features = ["compression"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
-sqlx = { version = "0.8", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlite"] }
+sqlx = { version = "0.9", default-features = false, features = ["derive", "runtime-tokio", "sqlite"] }
 tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 tokio-util = "0.7"
 url = "2.5"

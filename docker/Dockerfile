@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG NODE_VERSION=22
-ARG RUST_VERSION=1.96
+ARG RUST_VERSION=1.99
 ARG ALPINE_VERSION=3
 
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-slim AS frontend
