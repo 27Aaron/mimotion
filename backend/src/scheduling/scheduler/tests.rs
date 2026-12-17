@@ -1,11 +1,12 @@
 use chrono::{TimeZone, Utc};
+use proptest::prelude::*;
 use sqlx::sqlite::SqlitePoolOptions;
 
 use crate::storage::db::apply_legacy_compatible_migrations;
 
 use super::{
     ClaimedExecution, Completion, MAX_ATTEMPTS, STALE_EXECUTION_MS, enqueue_current_minute,
-    finish_success_or_failure, prune_history, recover_stale,
+    finish_success_or_failure, prune_history, random_step, recover_stale,
 };
 
 fn monday_nine_shanghai_ms() -> i64 {
@@ -331,4 +332,42 @@ async fn recover_stale_advances_next_run_and_logs_timeout_at_max_attempts() {
     .await
     .unwrap();
     assert!(next_run_at.is_some_and(|next| next > recovery_now));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    // Historical bug: 0113847 (step range bounds)
+    #[test]
+    fn prop_random_step_always_within_inclusive_bounds(
+        a in 1..=200_000_i64,
+        b in 1..=200_000_i64,
+    ) {
+        let (min_step, max_step) = if a <= b { (a, b) } else { (b, a) };
+        let step = random_step(min_step, max_step);
+        prop_assert!(step >= min_step && step <= max_step);
+    }
+
+    // Historical bug: 358c5c5 (prevent duplicate schedule runs within the same minute)
+    #[test]
+    fn prop_enqueue_is_at_most_once_across_all_offsets_in_same_minute(
+        offsets in prop::collection::vec(0..60_000_i64, 2..=6),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let pool = pool().await;
+            let slot = monday_nine_shanghai_ms();
+            insert_schedule(&pool, "once", "0 9 * * 1", 1, Some(slot)).await;
+
+            let mut total_inserted = 0_u64;
+            for offset in offsets {
+                total_inserted += enqueue_current_minute(&pool, slot + offset).await.unwrap();
+            }
+            assert_eq!(total_inserted, 1);
+            assert_eq!(enqueued_ids(&pool).await, vec!["once".to_owned()]);
+        });
+    }
 }

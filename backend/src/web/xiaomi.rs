@@ -425,3 +425,6 @@ fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
     }
     value[..end].to_owned()
 }
+
+#[cfg(test)]
+mod tests;

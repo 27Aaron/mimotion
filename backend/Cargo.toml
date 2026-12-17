@@ -45,6 +45,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.18", features = ["v4"] }
 
+[dev-dependencies]
+proptest = "1"
+
 [profile.release]
 lto = "thin"
 strip = true

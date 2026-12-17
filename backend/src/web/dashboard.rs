@@ -99,7 +99,11 @@ pub async fn get(State(state): State<Arc<AppState>>, user: AuthUser) -> Response
 }
 
 fn today_start_ms() -> i64 {
-    let now = Utc::now().with_timezone(&Shanghai);
+    shanghai_day_start_ms(Utc::now())
+}
+
+fn shanghai_day_start_ms(now_utc: chrono::DateTime<Utc>) -> i64 {
+    let now = now_utc.with_timezone(&Shanghai);
     let local_midnight = Shanghai
         .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
         .earliest()
@@ -111,3 +115,6 @@ fn today_start_ms() -> i64 {
         .unwrap_or(now);
     local_midnight.with_timezone(&Utc).timestamp_millis()
 }
+
+#[cfg(test)]
+mod tests;

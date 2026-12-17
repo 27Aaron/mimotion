@@ -1,7 +1,9 @@
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
+use chrono_tz::Asia::Shanghai;
+use proptest::prelude::*;
 use serde_json::json;
 
-use super::{ZeppErrorCode, build_set_steps_request, classify_vendor_failure};
+use super::{DEFAULT_DEVICE_ID, ZeppErrorCode, build_set_steps_request, classify_vendor_failure};
 
 #[test]
 fn builds_the_same_wire_shape_as_the_legacy_client() {
@@ -26,4 +28,44 @@ fn classifies_code_0104_as_token_expired_even_without_keyword_in_message() {
     let result = classify_vendor_failure(Some("failed"), &json!({ "code": "0104" }));
     assert_eq!(result.error_code, Some(ZeppErrorCode::TokenExpired));
     assert!(!result.retryable);
+}
+
+proptest! {
+    // Historical bugs: 5b6d4f1 (exact ttl replacement, Shanghai date, last_sync_data_time) & #96 (URL encoding)
+    #[test]
+    fn prop_build_set_steps_request_invariants(
+        device_id in "[a-zA-Z0-9&=%+_ -]{0,24}",
+        user_id in "[a-zA-Z0-9&=%+_ -]{1,24}",
+        steps in 1..=200_000_i64,
+        ts_secs in 1_577_836_800_i64..2_051_222_400_i64,
+        request_id in "[a-zA-Z0-9-]{1,36}",
+    ) {
+        let now = DateTime::<Utc>::from_timestamp(ts_secs, 0).unwrap();
+        let (url, body) = build_set_steps_request(&device_id, &user_id, steps, now, &request_id);
+
+        let expected_ts = format!("t={}", now.timestamp_millis());
+        prop_assert!(url.contains(&expected_ts));
+
+        // Form pairs must decode cleanly without parameter injection.
+        let pairs: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(body.as_bytes())
+                .into_owned()
+                .collect();
+        prop_assert_eq!(pairs.get("userid").map(String::as_str), Some(user_id.as_str()));
+        let expected_device = if device_id.is_empty() { DEFAULT_DEVICE_ID } else { device_id.as_str() };
+        prop_assert_eq!(pairs.get("last_deviceid").map(String::as_str), Some(expected_device));
+        let expected_sync = (now.timestamp() - 120).to_string();
+        prop_assert_eq!(
+            pairs.get("last_sync_data_time").map(String::as_str),
+            Some(expected_sync.as_str())
+        );
+
+        // Exact step count and Shanghai date must appear in data_json.
+        let expected_date = now.with_timezone(&Shanghai).format("%Y-%m-%d").to_string();
+        let expected_steps = format!("%5C%22ttl%5C%22%3A{steps}");
+        let expected_date_token = format!("%22date%22%3A%22{expected_date}%22");
+        prop_assert!(body.contains(&expected_steps));
+        prop_assert!(body.contains(&expected_date_token));
+        prop_assert!(!body.contains("2021-08-07"));
+    }
 }
