@@ -64,3 +64,6 @@ pub async fn check(
     transaction.commit().await?;
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests;

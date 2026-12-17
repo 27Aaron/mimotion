@@ -365,3 +365,6 @@ async fn owned_account(state: &Arc<AppState>, user_id: &str, account_id: &str) -
         .await
         .is_ok_and(|row| row.is_some())
 }
+
+#[cfg(test)]
+mod tests;
