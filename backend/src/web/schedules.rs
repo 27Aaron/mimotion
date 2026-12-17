@@ -12,13 +12,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::common::{app_error, json_error, no_store, require_id};
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduleQuery {
-    id: Option<String>,
-}
+use super::common::{IdQuery, app_error, json_error, no_store, require_id};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,38 +99,24 @@ pub async fn create(
     user: AuthUser,
     Json(input): Json<CreateScheduleRequest>,
 ) -> Response {
-    if !valid_step_range(input.min_step, input.max_step) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "步数范围无效",
-            "STEP_RANGE_INVALID",
-        );
-    }
     let calendar_mode = input
         .calendar_mode
         .as_deref()
         .unwrap_or(cron::WEEKLY_CALENDAR_MODE);
-    let Some(expression) = cron::normalize_for_calendar_mode(&input.cron_expression, calendar_mode)
-    else {
-        if !cron::is_valid_calendar_mode(calendar_mode) {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "日历模式无效",
-                "CALENDAR_MODE_INVALID",
-            );
-        }
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "Cron 表达式格式或取值无效",
-            "CRON_INVALID",
-        );
+    let expression = match validate_schedule_input(
+        &state,
+        &user.id,
+        &input.xiaomi_account_id,
+        &input.cron_expression,
+        calendar_mode,
+        input.min_step,
+        input.max_step,
+    )
+    .await
+    {
+        Ok(expression) => expression,
+        Err(response) => return response,
     };
-    if let Some(response) = daily_cron_error(&expression) {
-        return response;
-    }
-    if !owned_account(&state, &user.id, &input.xiaomi_account_id).await {
-        return json_error(StatusCode::NOT_FOUND, "小米账号不存在", "ACCOUNT_NOT_FOUND");
-    }
 
     let now = now_ms();
     let id = uuid::Uuid::new_v4().to_string();
@@ -165,7 +145,7 @@ pub async fn create(
 pub async fn update(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
-    Query(query): Query<ScheduleQuery>,
+    Query(query): Query<IdQuery>,
     Json(input): Json<UpdateScheduleRequest>,
 ) -> Response {
     let id = match require_id(query.id.as_deref()) {
@@ -192,44 +172,31 @@ pub async fn update(
     }
     let min_step = input.min_step.unwrap_or(existing.min_step);
     let max_step = input.max_step.unwrap_or(existing.max_step);
-    if !valid_step_range(min_step, max_step) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "步数范围无效",
-            "STEP_RANGE_INVALID",
-        );
-    }
     let calendar_mode = input
         .calendar_mode
         .as_deref()
         .unwrap_or(&existing.calendar_mode);
-    if !cron::is_valid_calendar_mode(calendar_mode) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "日历模式无效",
-            "CALENDAR_MODE_INVALID",
-        );
-    }
     let raw_expression = input
         .cron_expression
         .as_deref()
         .unwrap_or(&existing.cron_expression);
-    let Some(expression) = cron::normalize_for_calendar_mode(raw_expression, calendar_mode) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "Cron 表达式格式或取值无效",
-            "CRON_INVALID",
-        );
-    };
-    if let Some(response) = daily_cron_error(&expression) {
-        return response;
-    }
     let account_id = input
         .xiaomi_account_id
         .unwrap_or_else(|| existing.xiaomi_account_id.clone());
-    if !owned_account(&state, &user.id, &account_id).await {
-        return json_error(StatusCode::NOT_FOUND, "小米账号不存在", "ACCOUNT_NOT_FOUND");
-    }
+    let expression = match validate_schedule_input(
+        &state,
+        &user.id,
+        &account_id,
+        raw_expression,
+        calendar_mode,
+        min_step,
+        max_step,
+    )
+    .await
+    {
+        Ok(expression) => expression,
+        Err(response) => return response,
+    };
     let is_active = input
         .is_active
         .unwrap_or(existing.is_active.unwrap_or_default() != 0);
@@ -286,7 +253,7 @@ pub async fn update(
 pub async fn delete(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
-    Query(query): Query<ScheduleQuery>,
+    Query(query): Query<IdQuery>,
 ) -> Response {
     let id = match require_id(query.id.as_deref()) {
         Ok(id) => id,
@@ -341,16 +308,52 @@ pub async fn delete(
     no_store(serde_json::json!({ "success": true }))
 }
 
-fn daily_cron_error(expression: &str) -> Option<Response> {
-    if cron::at_most_once_per_day(expression) {
-        None
-    } else {
-        Some(json_error(
+#[allow(clippy::result_large_err)]
+async fn validate_schedule_input(
+    state: &Arc<AppState>,
+    user_id: &str,
+    account_id: &str,
+    raw_expression: &str,
+    calendar_mode: &str,
+    min_step: i64,
+    max_step: i64,
+) -> Result<String, Response> {
+    if !valid_step_range(min_step, max_step) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "步数范围无效",
+            "STEP_RANGE_INVALID",
+        ));
+    }
+    if !cron::is_valid_calendar_mode(calendar_mode) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "日历模式无效",
+            "CALENDAR_MODE_INVALID",
+        ));
+    }
+    let Some(expression) = cron::normalize_for_calendar_mode(raw_expression, calendar_mode) else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Cron 表达式格式或取值无效",
+            "CRON_INVALID",
+        ));
+    };
+    if !cron::at_most_once_per_day(&expression) {
+        return Err(json_error(
             StatusCode::BAD_REQUEST,
             "Cron 表达式每天最多触发一次",
             "CRON_TOO_FREQUENT",
-        ))
+        ));
     }
+    if !owned_account(state, user_id, account_id).await {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            "小米账号不存在",
+            "ACCOUNT_NOT_FOUND",
+        ));
+    }
+    Ok(expression)
 }
 
 fn valid_step_range(min_step: i64, max_step: i64) -> bool {

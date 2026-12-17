@@ -3,7 +3,6 @@ use std::sync::Arc;
 use axum::{
     Router,
     body::Body,
-    extract::State,
     http::{HeaderValue, Method, StatusCode, Uri, header},
     middleware,
     response::{IntoResponse, Response},
@@ -107,7 +106,7 @@ async fn add_security_headers(mut response: Response) -> Response {
     response
 }
 
-async fn health(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn health() -> impl IntoResponse {
     axum::Json(HealthResponse {
         status: "ok",
         service: "mimotion",

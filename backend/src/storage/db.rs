@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use bcrypt::{DEFAULT_COST, hash};
 use sha2::{Digest, Sha256};
 use sqlx::{
     Row,
@@ -62,11 +61,7 @@ pub async fn initialize_admin(config: &Config, pool: &sqlx::SqlitePool) -> anyho
     }
 
     let username = config.admin_username.clone();
-    let password = config.admin_password.clone();
-    let password_hash = tokio::task::spawn_blocking(move || hash(password, DEFAULT_COST))
-        .await
-        .map_err(|error| anyhow::anyhow!("管理员密码哈希任务失败: {error}"))?
-        .context("管理员密码哈希失败")?;
+    let password_hash = crate::auth::hash_password(config.admin_password.clone()).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
 

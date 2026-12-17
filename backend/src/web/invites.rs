@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{scheduling::cron, state::AppState, storage::models::InviteCodeRow, util::now_ms};
 
-use super::common::{AdminUser, app_error, json_error, no_store};
+use super::common::{AdminUser, app_error, is_unique_violation, json_error, no_store};
 
 #[derive(Debug, Deserialize)]
 pub struct DeleteInviteQuery {
@@ -61,11 +61,7 @@ pub async fn create(State(state): State<Arc<AppState>>, AdminUser(admin): AdminU
         .await
         {
             Ok(_) => return no_store(serde_json::json!({ "code": code })),
-            Err(error)
-                if error
-                    .as_database_error()
-                    .is_some_and(|db_error| db_error.is_unique_violation()) =>
-            {
+            Err(error) if is_unique_violation(&error) => {
                 continue;
             }
             Err(error) => return app_error(error),

@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::{self, AuthUser},
@@ -90,6 +90,24 @@ pub fn app_error(error: impl std::fmt::Display) -> Response {
         "服务内部错误",
         "INTERNAL_ERROR",
     )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdQuery {
+    pub id: Option<String>,
+}
+
+pub fn is_valid_password(password: &str) -> bool {
+    (8..=72).contains(&password.len())
+        && password.chars().any(|char| char.is_ascii_alphabetic())
+        && password.chars().any(|char| char.is_ascii_digit())
+}
+
+pub fn is_unique_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|db_error| db_error.is_unique_violation())
 }
 
 #[allow(clippy::result_large_err)]

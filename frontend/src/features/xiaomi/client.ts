@@ -1,3 +1,5 @@
+import { jsonMutation, jsonRequest } from '@/lib/api'
+
 export interface XiaomiAccount {
   id: string
   nickname: string
@@ -12,34 +14,24 @@ export interface XiaomiAccount {
   lastStep: number | null
 }
 
-export interface XiaomiAccountInput {
+interface XiaomiAccountInput {
   account: string
   password: string
   nickname?: string
 }
-
-import { jsonRequest } from '@/lib/api'
 
 export function listXiaomiAccounts(): Promise<XiaomiAccount[]> {
   return jsonRequest('/api/xiaomi')
 }
 
 export function createXiaomiAccount(input: XiaomiAccountInput) {
-  return jsonRequest('/api/xiaomi', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
-  })
+  return jsonMutation('/api/xiaomi', 'POST', input)
 }
 
 export function updateXiaomiAccount(id: string, input: Partial<XiaomiAccountInput>) {
-  return jsonRequest(`/api/xiaomi?id=${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
-  })
+  return jsonMutation(`/api/xiaomi?id=${id}`, 'PUT', input)
 }
 
 export function deleteXiaomiAccount(id: string) {
-  return jsonRequest(`/api/xiaomi?id=${id}`, { method: 'DELETE' })
+  return jsonMutation(`/api/xiaomi?id=${id}`, 'DELETE')
 }

@@ -235,7 +235,7 @@ async fn grant_login_tokens(
             ("third_name", "huami_phone".to_owned()),
         ]);
     }
-    let response = post_form_owned(client, "https://account.huami.com/v2/client/login", &data)
+    let response = post_form(client, "https://account.huami.com/v2/client/login", &data)
         .await
         .map_err(|error| (error, true))?;
     let status = response.status().as_u16();
@@ -281,26 +281,14 @@ fn token_info(payload: &Value) -> Option<(Option<String>, Option<String>, Option
     ))
 }
 
-async fn post_form(
+async fn post_form<K: AsRef<str>, V: AsRef<str>>(
     client: &reqwest::Client,
     url: &str,
-    data: &[(&str, &str)],
-) -> Result<reqwest::Response, String> {
-    login_request(client, url)
-        .body(form_urlencoded(data))
-        .send()
-        .await
-        .map_err(|error| format!("网络错误: {error}"))
-}
-
-async fn post_form_owned(
-    client: &reqwest::Client,
-    url: &str,
-    data: &[(impl AsRef<str>, String)],
+    data: &[(K, V)],
 ) -> Result<reqwest::Response, String> {
     let pairs = data
         .iter()
-        .map(|(key, value)| (key.as_ref(), value.as_str()))
+        .map(|(key, value)| (key.as_ref(), value.as_ref()))
         .collect::<Vec<_>>();
     login_request(client, url)
         .body(form_urlencoded(&pairs))

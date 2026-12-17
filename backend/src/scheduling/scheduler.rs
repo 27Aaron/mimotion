@@ -714,9 +714,7 @@ async fn notify_result(
     };
     let bark = async {
         if let Some(url) = secrets.bark_url.as_deref() {
-            notifications::send_bark(&state.http, url, &message)
-                .await
-                .ok();
+            notifications::send_bark(url, &message).await.ok();
         }
     };
     let telegram = async {

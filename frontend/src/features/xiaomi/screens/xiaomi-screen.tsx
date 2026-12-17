@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { useTranslations, useLocale } from "@/platform/i18n";
+import { useResource } from "@/hooks/use-resource";
 import {
   Trash2,
   Smartphone,
@@ -34,9 +35,10 @@ export default function XiaomiScreen() {
   const t = useTranslations("xiaomi");
   const tc = useTranslations("common");
   const locale = useLocale();
-  const [accounts, setAccounts] = useState<XiaomiAccount[] | null>(null);
-  const [loadError, setLoadError] = useState("");
-  const loadedRef = useRef(false);
+  const { data: accounts, loadError, reload: fetchAccounts } = useResource(
+    listXiaomiAccounts,
+    tc("requestFailed"),
+  );
   const [open, setOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -44,22 +46,6 @@ export default function XiaomiScreen() {
   const [editForm, setEditForm] = useState({ ...EMPTY_XIAOMI_ACCOUNT_FORM });
   const [editError, setEditError] = useState("");
   const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    fetchAccounts();
-  }, []);
-
-  async function fetchAccounts() {
-    try {
-      setAccounts(await listXiaomiAccounts());
-      loadedRef.current = true;
-      setLoadError("");
-    } catch (error) {
-      const message = requestErrorMessage(error, tc("requestFailed"));
-      if (loadedRef.current) toast.error(message);
-      else setLoadError(message);
-    }
-  }
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
@@ -72,7 +58,7 @@ export default function XiaomiScreen() {
       await fetchAccounts();
       toast.success(t("toastAdded"));
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : t("addFailed"));
+      toast.error(requestErrorMessage(requestError, t("addFailed")));
     } finally {
       setLoading(false);
     }
@@ -85,7 +71,7 @@ export default function XiaomiScreen() {
       await fetchAccounts();
       toast.success(t("toastDeleted"));
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : t("deleteFailed"));
+      toast.error(requestErrorMessage(requestError, t("deleteFailed")));
     }
   }
 
@@ -115,7 +101,7 @@ export default function XiaomiScreen() {
       await fetchAccounts();
       toast.success(t("toastUpdated"));
     } catch (requestError) {
-      setEditError(requestError instanceof Error ? requestError.message : t("updateFailed"));
+      setEditError(requestErrorMessage(requestError, t("updateFailed")));
     } finally {
       setLoading(false);
     }

@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useRef } from "react";
 import { useTranslations, useLocale } from "@/platform/i18n";
+import { useResource } from "@/hooks/use-resource";
 import { toast } from "sonner";
 import {
   Trash2,
@@ -21,7 +22,7 @@ import {
   Card,
   CardContent,
 } from "@/components/ui/card";
-import { jsonRequest, requestErrorMessage } from "@/lib/api";
+import { jsonMutation, jsonRequest, requestErrorMessage } from "@/lib/api";
 import { formatShanghaiDateTime } from "@/lib/time/format";
 import { cn } from "@/lib/utils";
 
@@ -37,55 +38,38 @@ export default function InviteScreen() {
   const t = useTranslations("invite");
   const tc = useTranslations("common");
   const locale = useLocale();
-  const [codes, setCodes] = useState<InviteCode[] | null>(null);
-  const [loadError, setLoadError] = useState("");
-  const loadedRef = useRef(false);
+  const { data: codes, loadError, reload: fetchCodes } = useResource(
+    () => jsonRequest<InviteCode[]>("/api/invite"),
+    tc("requestFailed"),
+  );
   const [newCode, setNewCode] = useState("");
   const [loading, setLoading] = useState(false);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const [filter, setFilter] = useState<FilterType>("unused");
 
-  useEffect(() => {
-    fetchCodes();
-  }, []);
-
-  async function fetchCodes() {
-    try {
-      setCodes(await jsonRequest<InviteCode[]>("/api/invite"));
-      loadedRef.current = true;
-      setLoadError("");
-    } catch (error) {
-      const message = requestErrorMessage(error, tc("requestFailed"));
-      if (loadedRef.current) toast.error(message);
-      else setLoadError(message);
-    }
-  }
-
   async function handleCreate() {
     setLoading(true);
-    const data = await jsonRequest<{ code: string }>("/api/invite", {
-      method: "POST",
-    }).catch((error: unknown) => {
-      toast.error(requestErrorMessage(error, tc("requestFailed")));
-      return null;
-    });
-    if (data) {
+    try {
+      const data = await jsonMutation<{ code: string }>("/api/invite", "POST");
       setNewCode(data.code);
-      fetchCodes();
+      void fetchCodes();
       toast.success(t("toastGenerated"));
+    } catch (error) {
+      toast.error(requestErrorMessage(error, tc("requestFailed")));
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   }
 
   async function handleDelete(code: string) {
     if (!confirm(t("confirmDelete"))) return;
     try {
-      await jsonRequest(`/api/invite?code=${code}`, { method: "DELETE" });
-      fetchCodes();
+      await jsonMutation(`/api/invite?code=${code}`, "DELETE");
+      void fetchCodes();
       toast.success(t("toastDeleted"));
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : tc("requestFailed"));
+      toast.error(requestErrorMessage(requestError, tc("requestFailed")));
     }
   }
 
