@@ -1,4 +1,4 @@
-import { useState, Suspense } from "react";
+import { useState } from "react";
 import { useRouter, useSearchParams } from "@/platform/navigation";
 import { useTranslations } from "@/platform/i18n";
 import { Footprints } from "lucide-react";
@@ -9,14 +9,6 @@ import { LocaleSwitcher } from "@/components/layout/locale-switcher";
 import { ThemeToggle } from "@/components/layout/theme-toggle";
 
 export default function LoginScreen() {
-  return (
-    <Suspense>
-      <AuthPage />
-    </Suspense>
-  );
-}
-
-function AuthPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const inviteCode = searchParams.get("code") || "";

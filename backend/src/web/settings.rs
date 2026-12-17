@@ -13,14 +13,16 @@ use crate::{
     util::now_ms,
 };
 
-use super::common::{app_error, json_error, no_store, secure_cookie, with_set_cookie};
+use super::common::{
+    app_error, is_unique_violation, is_valid_password, json_error, no_store, secure_cookie,
+    with_set_cookie,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsResponse {
     id: String,
     username: String,
-    #[serde(rename = "isAdmin")]
     is_admin: bool,
     locale: String,
     bark_url: Option<String>,
@@ -122,11 +124,7 @@ pub async fn update(
     }
 
     let new_password_hash = if let Some(password) = input.password {
-        if password.len() < 8
-            || password.len() > 72
-            || !password.chars().any(|char| char.is_ascii_alphabetic())
-            || !password.chars().any(|char| char.is_ascii_digit())
-        {
+        if !is_valid_password(&password) {
             return json_error(
                 StatusCode::BAD_REQUEST,
                 "新密码需 8-72 位，包含字母和数字",
@@ -289,7 +287,7 @@ pub async fn test_push(
                 body: "如果你看到这条消息，说明 Bark 推送配置成功！",
                 subtitle: None,
             };
-            match notifications::send_bark(&state.http, url.trim(), &message).await {
+            match notifications::send_bark(url.trim(), &message).await {
                 Ok(()) => no_store(serde_json::json!({
                     "success": true,
                     "message": "Bark 测试推送已发送",
@@ -385,12 +383,6 @@ fn store_secret(config: &Config, value: Option<String>) -> Result<StoredSecret, 
             iv: None,
         }),
     }
-}
-
-fn is_unique_violation(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .is_some_and(|db_error| db_error.is_unique_violation())
 }
 
 #[cfg(test)]

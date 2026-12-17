@@ -52,6 +52,5 @@ export function useRouter() {
     push: (path: string) => navigate(path),
     replace: (path: string, options?: { locale?: "zh" | "en" }) =>
       navigate(path, options?.locale ?? currentLocale(), true),
-    refresh: () => undefined,
   };
 }

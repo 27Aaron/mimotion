@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useTranslations, useLocale } from "@/platform/i18n";
+import { useResource } from "@/hooks/use-resource";
 import { toast } from "sonner";
 import {
   Trash2,
@@ -34,19 +35,20 @@ import {
   createSchedule,
   deleteSchedule,
   listSchedules,
-  listXiaomiAccounts,
   updateSchedule,
   type XiaomiAccountOption,
 } from "@/features/schedules/client";
+import { listXiaomiAccounts } from "@/features/xiaomi/client";
 
 export default function SchedulesScreen() {
   const t = useTranslations("schedules");
   const tc = useTranslations("common");
   const locale = useLocale();
 
-  const [schedules, setSchedules] = useState<Schedule[] | null>(null);
-  const [loadError, setLoadError] = useState("");
-  const loadedRef = useRef(false);
+  const { data: schedules, loadError, reload: fetchSchedules } = useResource(
+    listSchedules,
+    tc("requestFailed"),
+  );
   const [open, setOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -56,30 +58,13 @@ export default function SchedulesScreen() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    fetchSchedules();
-    fetchAccounts();
+    listXiaomiAccounts().then(setAccounts).catch(() => {});
   }, []);
 
-  async function fetchSchedules() {
-    try {
-      setSchedules(await listSchedules());
-      loadedRef.current = true;
-      setLoadError("");
-    } catch (error) {
-      const message = requestErrorMessage(error, tc("requestFailed"));
-      if (loadedRef.current) toast.error(message);
-      else setLoadError(message);
-    }
-  }
-
-  async function fetchAccounts() {
-    try { setAccounts(await listXiaomiAccounts()); } catch { /* surfaced by mutations */ }
-  }
-
-  async function handleAdd(e: React.FormEvent) {
+  async function submitSchedule(e: React.FormEvent, mode: "create" | "edit") {
     e.preventDefault();
     setError("");
-
+    if (mode === "edit" && !editingId) return;
     if (form.calendarMode === "weekly" && form.days.length === 0) {
       setError(t("selectAtLeastOneDay"));
       return;
@@ -87,16 +72,26 @@ export default function SchedulesScreen() {
 
     setLoading(true);
     try {
-      await createSchedule(form);
-      setOpen(false);
+      if (mode === "create") {
+        await createSchedule(form);
+        setOpen(false);
+      } else {
+        await updateSchedule(editingId!, form);
+        setEditOpen(false);
+        setEditingId(null);
+      }
       setForm({ ...DEFAULT_SCHEDULE_FORM });
       await fetchSchedules();
-      toast.success(t("toastCreated"));
+      toast.success(t(mode === "create" ? "toastCreated" : "toastUpdated"));
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : t("createFailed"));
+      toast.error(requestErrorMessage(requestError, t(mode === "create" ? "createFailed" : "updateFailed")));
     } finally {
       setLoading(false);
     }
+  }
+
+  function handleAdd(e: React.FormEvent) {
+    return submitSchedule(e, "create");
   }
 
   function openEdit(s: Schedule) {
@@ -115,29 +110,8 @@ export default function SchedulesScreen() {
     setEditOpen(true);
   }
 
-  async function handleSaveEdit(e: React.FormEvent) {
-    e.preventDefault();
-    setError("");
-
-    if (!editingId) return;
-    if (form.calendarMode === "weekly" && form.days.length === 0) {
-      setError(t("selectAtLeastOneDay"));
-      return;
-    }
-
-    setLoading(true);
-    try {
-      await updateSchedule(editingId, form);
-      setEditOpen(false);
-      setEditingId(null);
-      setForm({ ...DEFAULT_SCHEDULE_FORM });
-      await fetchSchedules();
-      toast.success(t("toastUpdated"));
-    } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : t("updateFailed"));
-    } finally {
-      setLoading(false);
-    }
+  function handleSaveEdit(e: React.FormEvent) {
+    return submitSchedule(e, "edit");
   }
 
   async function handleDelete(id: string) {
@@ -147,7 +121,7 @@ export default function SchedulesScreen() {
       await fetchSchedules();
       toast.success(t("toastDeleted"));
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : t("operationFailed"));
+      toast.error(requestErrorMessage(requestError, t("operationFailed")));
     }
   }
 
@@ -156,7 +130,7 @@ export default function SchedulesScreen() {
       await updateSchedule(id, { isActive: !isActive });
       await fetchSchedules();
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : t("operationFailed"));
+      toast.error(requestErrorMessage(requestError, t("operationFailed")));
     }
   }
 

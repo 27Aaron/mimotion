@@ -5,13 +5,10 @@ use std::{
 
 use anyhow::{Context, bail};
 use serde::Serialize;
-use sqlx::SqlitePool;
 use tokio::net::lookup_host;
 use url::Url;
 
-use crate::{
-    config::Config, security::crypto, storage::models::UserRow, storage::queries::find_user_by_id,
-};
+use crate::{config::Config, security::crypto, storage::models::UserRow};
 
 pub const BARK_ICON_URL: &str =
     "https://cdn.jsdelivr.net/gh/27Aaron/mimotion@main/frontend/public/icon.png?v=1";
@@ -52,24 +49,9 @@ pub fn decrypt_user_secrets(config: &Config, row: &UserRow) -> anyhow::Result<No
     })
 }
 
-pub async fn get_user_secrets(
-    config: &Config,
-    pool: &SqlitePool,
-    user_id: &str,
-) -> anyhow::Result<NotificationSecrets> {
-    let row = find_user_by_id(pool, user_id)
-        .await?
-        .context("用户不存在")?;
-    decrypt_user_secrets(config, &row)
-}
-
 const MAX_BARK_URL_LEN: usize = 2048;
 
-pub async fn send_bark(
-    _client: &reqwest::Client,
-    url: &str,
-    message: &PushMessage<'_>,
-) -> anyhow::Result<()> {
+pub async fn send_bark(url: &str, message: &PushMessage<'_>) -> anyhow::Result<()> {
     let Some((parsed_url, host, addrs)) = resolve_safe_bark_target(url).await else {
         bail!("Bark URL 不安全或格式无效");
     };

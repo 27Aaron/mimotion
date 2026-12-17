@@ -20,13 +20,7 @@ use crate::{
     xiaomi,
 };
 
-use super::common::{app_error, json_error, no_store, require_id};
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountQuery {
-    id: Option<String>,
-}
+use super::common::{IdQuery, app_error, json_error, no_store, require_id};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,17 +112,6 @@ pub async fn create(
     user: AuthUser,
     Json(input): Json<CreateAccountRequest>,
 ) -> Response {
-    if input.account.trim().is_empty()
-        || input.account.len() > 128
-        || input.password.is_empty()
-        || input.password.len() > 128
-    {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "账号或密码格式无效",
-            "VALIDATION_FAILED",
-        );
-    }
     let nickname = input
         .nickname
         .map(|value| value.trim().to_owned())
@@ -140,48 +123,27 @@ pub async fn create(
             "VALIDATION_FAILED",
         );
     }
-
-    let login = xiaomi::login_account(&state.http, input.account.trim(), &input.password).await;
-    if !login.success {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            login.error.unwrap_or_else(|| "小米账号验证失败".to_owned()),
-            "XIAOMI_LOGIN_FAILED",
-        );
-    }
-    let Some(app_token) = login.app_token.as_deref() else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "获取 app_token 失败",
-            "XIAOMI_LOGIN_FAILED",
-        );
-    };
-    let credentials = match encrypt_credentials(
-        &state.config,
-        app_token,
-        login.login_token.as_deref(),
-        &input.password,
-    ) {
+    let auth = match authenticate_and_encrypt(&state, &input.account, &input.password).await {
         Ok(value) => value,
         Err(response) => return response,
     };
     let now = now_ms();
     let id = uuid::Uuid::new_v4().to_string();
-    let final_nickname = nickname.unwrap_or_else(|| truncate_utf8_bytes(input.account.trim(), 64));
+    let final_nickname = nickname.unwrap_or_else(|| truncate_utf8_bytes(&auth.account, 64));
     if let Err(error) = sqlx::query(
         "INSERT INTO xiaomi_accounts (id, user_id, xiaomi_user_id, account, token_data, token_iv, login_token_data, login_token_iv, password_data, password_iv, device_id, nickname, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
     )
     .bind(&id)
     .bind(&user.id)
-    .bind(login.user_id)
-    .bind(input.account.trim())
-    .bind(credentials.token_data)
-    .bind(credentials.token_iv)
-    .bind(credentials.login_token_data)
-    .bind(credentials.login_token_iv)
-    .bind(credentials.password_data)
-    .bind(credentials.password_iv)
-    .bind(login.device_id)
+    .bind(auth.user_id)
+    .bind(auth.account)
+    .bind(auth.credentials.token_data)
+    .bind(auth.credentials.token_iv)
+    .bind(auth.credentials.login_token_data)
+    .bind(auth.credentials.login_token_iv)
+    .bind(auth.credentials.password_data)
+    .bind(auth.credentials.password_iv)
+    .bind(auth.device_id)
     .bind(&final_nickname)
     .bind(now)
     .bind(now)
@@ -200,7 +162,7 @@ pub async fn create(
 pub async fn update(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
-    Query(query): Query<AccountQuery>,
+    Query(query): Query<IdQuery>,
     Json(input): Json<UpdateAccountRequest>,
 ) -> Response {
     let id = match require_id(query.id.as_deref()) {
@@ -243,53 +205,22 @@ pub async fn update(
     let now = now_ms();
     let affected = if let (Some(new_account), Some(new_password)) = (input.account, input.password)
     {
-        if new_account.trim().is_empty()
-            || new_account.len() > 128
-            || new_password.is_empty()
-            || new_password.len() > 128
-        {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "账号或密码格式无效",
-                "VALIDATION_FAILED",
-            );
-        }
-        let login = xiaomi::login_account(&state.http, new_account.trim(), &new_password).await;
-        if !login.success {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                login.error.unwrap_or_else(|| "小米账号验证失败".to_owned()),
-                "XIAOMI_LOGIN_FAILED",
-            );
-        }
-        let Some(app_token) = login.app_token.as_deref() else {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "获取 app_token 失败",
-                "XIAOMI_LOGIN_FAILED",
-            );
-        };
-        let encrypted = match encrypt_credentials(
-            &state.config,
-            app_token,
-            login.login_token.as_deref(),
-            &new_password,
-        ) {
+        let auth = match authenticate_and_encrypt(&state, &new_account, &new_password).await {
             Ok(value) => value,
             Err(response) => return response,
         };
         match sqlx::query(
             "UPDATE xiaomi_accounts SET xiaomi_user_id = ?, account = ?, token_data = ?, token_iv = ?, login_token_data = ?, login_token_iv = ?, password_data = ?, password_iv = ?, device_id = ?, nickname = ?, status = 'active', last_error = NULL, updated_at = ? WHERE id = ? AND user_id = ?",
         )
-        .bind(login.user_id)
-        .bind(new_account.trim())
-        .bind(encrypted.token_data)
-        .bind(encrypted.token_iv)
-        .bind(encrypted.login_token_data)
-        .bind(encrypted.login_token_iv)
-        .bind(encrypted.password_data)
-        .bind(encrypted.password_iv)
-        .bind(login.device_id)
+        .bind(auth.user_id)
+        .bind(auth.account)
+        .bind(auth.credentials.token_data)
+        .bind(auth.credentials.token_iv)
+        .bind(auth.credentials.login_token_data)
+        .bind(auth.credentials.login_token_iv)
+        .bind(auth.credentials.password_data)
+        .bind(auth.credentials.password_iv)
+        .bind(auth.device_id)
         .bind(nickname)
         .bind(now)
         .bind(&id)
@@ -333,7 +264,7 @@ pub async fn update(
 pub async fn delete(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
-    Query(query): Query<AccountQuery>,
+    Query(query): Query<IdQuery>,
 ) -> Response {
     let id = match require_id(query.id.as_deref()) {
         Ok(id) => id,
@@ -378,6 +309,57 @@ pub async fn delete(
         return app_error(error);
     }
     no_store(serde_json::json!({ "success": true }))
+}
+
+struct AuthenticatedAccount {
+    account: String,
+    user_id: Option<String>,
+    device_id: Option<String>,
+    credentials: EncryptedCredentials,
+}
+
+#[allow(clippy::result_large_err)]
+async fn authenticate_and_encrypt(
+    state: &Arc<AppState>,
+    raw_account: &str,
+    password: &str,
+) -> Result<AuthenticatedAccount, Response> {
+    let account = raw_account.trim();
+    if account.is_empty() || raw_account.len() > 128 || password.is_empty() || password.len() > 128
+    {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "账号或密码格式无效",
+            "VALIDATION_FAILED",
+        ));
+    }
+    let login = xiaomi::login_account(&state.http, account, password).await;
+    if !login.success {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            login.error.unwrap_or_else(|| "小米账号验证失败".to_owned()),
+            "XIAOMI_LOGIN_FAILED",
+        ));
+    }
+    let Some(app_token) = login.app_token.as_deref() else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "获取 app_token 失败",
+            "XIAOMI_LOGIN_FAILED",
+        ));
+    };
+    let credentials = encrypt_credentials(
+        &state.config,
+        app_token,
+        login.login_token.as_deref(),
+        password,
+    )?;
+    Ok(AuthenticatedAccount {
+        account: account.to_owned(),
+        user_id: login.user_id,
+        device_id: login.device_id,
+        credentials,
+    })
 }
 
 struct EncryptedCredentials {

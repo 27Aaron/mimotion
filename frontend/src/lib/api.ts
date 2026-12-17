@@ -4,6 +4,22 @@ export function requestErrorMessage(error: unknown, fallback = '请求失败') {
   return error instanceof Error && error.message ? error.message : fallback
 }
 
+export function jsonMutation<T = unknown>(
+  input: RequestInfo | URL,
+  method: 'POST' | 'PUT' | 'DELETE',
+  body?: unknown,
+): Promise<T> {
+  return jsonRequest<T>(input, {
+    method,
+    ...(body !== undefined
+      ? {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }
+      : {}),
+  })
+}
+
 export async function jsonRequest<T>(
   input: RequestInfo | URL,
   init?: RequestInit,

@@ -11,8 +11,8 @@ use std::sync::Arc;
 use crate::{auth, security::rate_limit, state::AppState, util::now_ms};
 
 use super::common::{
-    app_error, empty_response, json_error, no_store, rate_limit_headers, request_ip, secure_cookie,
-    with_set_cookie,
+    app_error, empty_response, is_unique_violation, is_valid_password, json_error, no_store,
+    rate_limit_headers, request_ip, secure_cookie, with_set_cookie,
 };
 
 #[derive(Debug, Deserialize)]
@@ -118,14 +118,7 @@ pub async fn register(
             "USERNAME_LENGTH",
         );
     }
-    if input.password.len() < 8
-        || input.password.len() > 72
-        || !input
-            .password
-            .chars()
-            .any(|char| char.is_ascii_alphabetic())
-        || !input.password.chars().any(|char| char.is_ascii_digit())
-    {
+    if !is_valid_password(&input.password) {
         return json_error(
             StatusCode::BAD_REQUEST,
             "密码需 8-72 位，包含字母和数字",
@@ -220,10 +213,7 @@ pub async fn register(
     .execute(&mut *transaction)
     .await
     {
-        if error
-            .as_database_error()
-            .is_some_and(|db_error| db_error.is_unique_violation())
-        {
+        if is_unique_violation(&error) {
             return json_error(StatusCode::BAD_REQUEST, "用户名已被使用", "USERNAME_TAKEN");
         }
         return app_error(error);
@@ -279,11 +269,7 @@ pub async fn register(
     with_set_cookie(response, auth::session_cookie(&token, secure_cookie()))
 }
 
-pub async fn logout(
-    method: Method,
-    State(_state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
+pub async fn logout(method: Method, headers: HeaderMap) -> Response {
     let response = if method == Method::GET {
         let locale = auth::cookie_value(&headers, "NEXT_LOCALE")
             .filter(|value| *value == "zh" || *value == "en")

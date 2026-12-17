@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef } from "react";
+import { useState } from "react";
 import { useTranslations, useLocale } from "@/platform/i18n";
+import { useResource } from "@/hooks/use-resource";
 import { toast } from "sonner";
 import { StatsGrid } from "@/components/dashboard/stats-grid";
 import { PageHeader } from "@/components/layout/page-header";
@@ -23,7 +24,7 @@ import {
 } from "@/components/ui/field";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { jsonRequest, requestErrorMessage } from "@/lib/api";
+import { jsonMutation, jsonRequest, requestErrorMessage } from "@/lib/api";
 import { formatShanghaiDateTime } from "@/lib/time/format";
 import { cn } from "@/lib/utils";
 import {
@@ -61,42 +62,25 @@ export default function AdminScreen() {
   const tc = useTranslations("common");
   const tn = useTranslations("nav");
   const locale = useLocale();
-  const [users, setUsers] = useState<UserRow[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState("");
-  const loadedRef = useRef(false);
+  const { data: usersData, loading, loadError, reload: fetchUsers } = useResource(
+    () => jsonRequest<UserRow[]>("/api/admin/users"),
+    tc("requestFailed"),
+  );
+  const users = usersData ?? [];
   const [resetOpen, setResetOpen] = useState(false);
   const [resetUser, setResetUser] = useState<UserRow | null>(null);
   const [newPassword, setNewPassword] = useState("");
   const [resetLoading, setResetLoading] = useState(false);
   const [resetError, setResetError] = useState("");
 
-  useEffect(() => {
-    fetchUsers();
-  }, []);
-
-  async function fetchUsers() {
-    setLoading(true);
-    try {
-      setUsers(await jsonRequest<UserRow[]>("/api/admin/users"));
-      loadedRef.current = true;
-      setLoadError("");
-    } catch (error) {
-      const message = requestErrorMessage(error, tc("requestFailed"));
-      if (loadedRef.current) toast.error(message);
-      else setLoadError(message);
-    }
-    setLoading(false);
-  }
-
   async function handleDelete(id: string, username: string) {
     if (!confirm(t("confirmDeleteUser", { username }))) return;
     try {
-      await jsonRequest(`/api/admin/users?id=${id}`, { method: "DELETE" });
-      fetchUsers();
+      await jsonMutation(`/api/admin/users?id=${id}`, "DELETE");
+      void fetchUsers();
       toast.success(t("toastDeleted"));
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : t("deleteFailed"));
+      toast.error(requestErrorMessage(requestError, t("deleteFailed")));
     }
   }
 
@@ -114,16 +98,12 @@ export default function AdminScreen() {
     setResetError("");
 
     try {
-      await jsonRequest("/api/admin/users", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId: resetUser.id, newPassword }),
-      });
+      await jsonMutation("/api/admin/users", "PUT", { userId: resetUser.id, newPassword });
       setResetOpen(false);
       setResetUser(null);
       toast.success(t("toastPasswordReset"));
     } catch (requestError) {
-      setResetError(requestError instanceof Error ? requestError.message : t("resetFailed"));
+      setResetError(requestErrorMessage(requestError, t("resetFailed")));
     } finally {
       setResetLoading(false);
     }

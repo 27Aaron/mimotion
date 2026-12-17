@@ -11,13 +11,7 @@ use sqlx::Row;
 
 use crate::{auth, state::AppState, util::now_ms};
 
-use super::common::{AdminUser, app_error, json_error, no_store};
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserQuery {
-    id: Option<String>,
-}
+use super::common::{AdminUser, IdQuery, app_error, is_valid_password, json_error, no_store};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,7 +25,6 @@ pub struct ResetPasswordRequest {
 struct UserResponse {
     id: String,
     username: String,
-    #[serde(rename = "isAdmin")]
     is_admin: bool,
     bark_configured: bool,
     telegram_configured: bool,
@@ -97,14 +90,7 @@ pub async fn reset_password(
             "CANNOT_RESET_SELF",
         );
     }
-    if input.new_password.len() < 8
-        || input.new_password.len() > 72
-        || !input
-            .new_password
-            .chars()
-            .any(|char| char.is_ascii_alphabetic())
-        || !input.new_password.chars().any(|char| char.is_ascii_digit())
-    {
+    if !is_valid_password(&input.new_password) {
         return json_error(
             StatusCode::BAD_REQUEST,
             "密码需 8-72 位，包含字母和数字",
@@ -133,7 +119,7 @@ pub async fn reset_password(
 pub async fn delete(
     State(state): State<Arc<AppState>>,
     AdminUser(admin): AdminUser,
-    Query(query): Query<UserQuery>,
+    Query(query): Query<IdQuery>,
 ) -> Response {
     let Some(user_id) = query.id.filter(|value| !value.is_empty()) else {
         return json_error(
