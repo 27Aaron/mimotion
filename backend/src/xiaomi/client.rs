@@ -1,11 +1,66 @@
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use chrono_tz::Asia::Shanghai;
 use serde_json::Value;
 
+const FIXED_UTC8_START_MS: i64 = 694_224_000_000;
+const SHANGHAI_OFFSET_MS: i64 = 8 * 60 * 60 * 1000;
+
 const DATA_JSON_TEMPLATE: &str = include_str!("data_template.txt");
 const DEFAULT_DEVICE_ID: &str = "DA932FFFFE8816E7";
+const DATE_MARKER: &str = "2021-08-07";
+const STEP_MARKER: &str = "%5C%22ttl%5C%22%3A18272";
+const STEP_PREFIX: &str = "%5C%22ttl%5C%22%3A";
+
+struct TemplateParts {
+    before_first: &'static str,
+    between: &'static str,
+    after_second: &'static str,
+    date_first: bool,
+}
+
+fn template_parts() -> &'static TemplateParts {
+    static PARTS: OnceLock<TemplateParts> = OnceLock::new();
+    PARTS.get_or_init(|| {
+        let trimmed = DATA_JSON_TEMPLATE.trim_end();
+        let date_pos = trimmed
+            .find(DATE_MARKER)
+            .expect("data_template.txt must contain date marker");
+        let step_pos = trimmed
+            .find(STEP_MARKER)
+            .expect("data_template.txt must contain step marker");
+        if date_pos < step_pos {
+            TemplateParts {
+                before_first: &trimmed[..date_pos],
+                between: &trimmed[date_pos + DATE_MARKER.len()..step_pos],
+                after_second: &trimmed[step_pos + STEP_MARKER.len()..],
+                date_first: true,
+            }
+        } else {
+            TemplateParts {
+                before_first: &trimmed[..step_pos],
+                between: &trimmed[step_pos + STEP_MARKER.len()..date_pos],
+                after_second: &trimmed[date_pos + DATE_MARKER.len()..],
+                date_first: false,
+            }
+        }
+    })
+}
+
+#[inline]
+fn push_form_encoded(out: &mut String, value: &str) {
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'*'))
+    {
+        out.push_str(value);
+    } else {
+        for chunk in url::form_urlencoded::byte_serialize(value.as_bytes()) {
+            out.push_str(chunk);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZeppErrorCode {
@@ -24,6 +79,57 @@ pub struct SetStepResult {
     pub retryable: bool,
 }
 
+#[inline]
+fn push_i64(out: &mut String, value: i64) {
+    let mut buf = [0_u8; 20];
+    let mut pos = buf.len();
+    let negative = value < 0;
+    let mut n = value.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // SAFETY: digits and '-' are strictly ASCII UTF-8.
+    out.push_str(std::str::from_utf8(&buf[pos..]).expect("ascii digits"));
+}
+
+#[inline]
+fn push_shanghai_date(out: &mut String, now: DateTime<Utc>) {
+    let timestamp_ms = now.timestamp_millis();
+    let (year, month, day) = if let Some(shanghai_ms) = (timestamp_ms >= FIXED_UTC8_START_MS)
+        .then(|| timestamp_ms.checked_add(SHANGHAI_OFFSET_MS))
+        .flatten()
+        && let Some(dt) = DateTime::<Utc>::from_timestamp_millis(shanghai_ms)
+    {
+        (dt.year(), dt.month(), dt.day())
+    } else {
+        let local = now.with_timezone(&Shanghai);
+        (local.year(), local.month(), local.day())
+    };
+    let y = year.unsigned_abs();
+    let buf = [
+        b'0' + ((y / 1000) % 10) as u8,
+        b'0' + ((y / 100) % 10) as u8,
+        b'0' + ((y / 10) % 10) as u8,
+        b'0' + (y % 10) as u8,
+        b'-',
+        b'0' + (month / 10) as u8,
+        b'0' + (month % 10) as u8,
+        b'-',
+        b'0' + (day / 10) as u8,
+        b'0' + (day % 10) as u8,
+    ];
+    out.push_str(std::str::from_utf8(&buf).expect("ascii date"));
+}
+
 pub fn build_set_steps_request(
     device_id: &str,
     xiaomi_user_id: &str,
@@ -32,12 +138,6 @@ pub fn build_set_steps_request(
     request_id: &str,
 ) -> (String, String) {
     let timestamp = now.timestamp_millis();
-    let today = now.with_timezone(&Shanghai).format("%Y-%m-%d").to_string();
-    let encoded_steps = format!("%5C%22ttl%5C%22%3A{steps}");
-    let data_json = DATA_JSON_TEMPLATE
-        .trim_end()
-        .replace("2021-08-07", &today)
-        .replace("%5C%22ttl%5C%22%3A18272", &encoded_steps);
     let last_sync_time = now.timestamp() - 120;
     let device_id = if device_id.is_empty() {
         DEFAULT_DEVICE_ID
@@ -45,21 +145,38 @@ pub fn build_set_steps_request(
         device_id
     };
 
-    let encoded_user_id: String =
-        url::form_urlencoded::byte_serialize(xiaomi_user_id.as_bytes()).collect();
-    let encoded_device_id: String =
-        url::form_urlencoded::byte_serialize(device_id.as_bytes()).collect();
-    let encoded_request_id: String =
-        url::form_urlencoded::byte_serialize(request_id.as_bytes()).collect();
+    let mut url = String::with_capacity(80 + request_id.len());
+    url.push_str("https://api-mifit-cn.huami.com/v1/data/band_data.json?&t=");
+    push_i64(&mut url, timestamp);
+    url.push_str("&r=");
+    push_form_encoded(&mut url, request_id);
 
-    (
-        format!(
-            "https://api-mifit-cn.huami.com/v1/data/band_data.json?&t={timestamp}&r={encoded_request_id}"
-        ),
-        format!(
-            "userid={encoded_user_id}&last_sync_data_time={last_sync_time}&device_type=0&last_deviceid={encoded_device_id}&data_json={data_json}"
-        ),
-    )
+    let parts = template_parts();
+    let mut body = String::with_capacity(
+        DATA_JSON_TEMPLATE.len() + xiaomi_user_id.len() + device_id.len() + 96,
+    );
+    body.push_str("userid=");
+    push_form_encoded(&mut body, xiaomi_user_id);
+    body.push_str("&last_sync_data_time=");
+    push_i64(&mut body, last_sync_time);
+    body.push_str("&device_type=0&last_deviceid=");
+    push_form_encoded(&mut body, device_id);
+    body.push_str("&data_json=");
+    body.push_str(parts.before_first);
+    if parts.date_first {
+        push_shanghai_date(&mut body, now);
+        body.push_str(parts.between);
+        body.push_str(STEP_PREFIX);
+        push_i64(&mut body, steps);
+    } else {
+        body.push_str(STEP_PREFIX);
+        push_i64(&mut body, steps);
+        body.push_str(parts.between);
+        push_shanghai_date(&mut body, now);
+    }
+    body.push_str(parts.after_second);
+
+    (url, body)
 }
 
 pub async fn set_steps(

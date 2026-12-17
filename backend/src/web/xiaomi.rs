@@ -10,14 +10,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
 use crate::{
-    auth::AuthUser,
-    config::Config,
-    scheduling::cron,
-    security::crypto,
-    state::AppState,
-    storage::queries::{find_account_for_user, find_accounts_by_user},
-    util::now_ms,
-    xiaomi,
+    auth::AuthUser, config::Config, scheduling::cron, security::crypto, state::AppState,
+    storage::queries::find_account_for_user, util::now_ms, xiaomi,
 };
 
 use super::common::{IdQuery, app_error, json_error, no_store, require_id};
@@ -56,54 +50,45 @@ struct AccountResponse {
 }
 
 pub async fn list(State(state): State<Arc<AppState>>, user: AuthUser) -> Response {
-    let accounts = match find_accounts_by_user(&state.db, &user.id).await {
+    let rows = match sqlx::query(
+        "SELECT a.id, a.nickname, a.account, a.status, a.last_sync_at, a.last_error, a.created_at, a.updated_at, \
+         (SELECT COUNT(*) FROM schedules s WHERE s.user_id = a.user_id AND s.xiaomi_account_id = a.id) AS schedule_count, \
+         (SELECT COUNT(*) FROM schedules s WHERE s.user_id = a.user_id AND s.xiaomi_account_id = a.id AND s.is_active = 1) AS active_schedule_count, \
+         (SELECT rl.step_written FROM run_logs rl JOIN schedules s ON s.id = rl.schedule_id WHERE s.user_id = a.user_id AND s.xiaomi_account_id = a.id ORDER BY rl.executed_at DESC, rl.id DESC LIMIT 1) AS last_step \
+         FROM xiaomi_accounts a WHERE a.user_id = ? ORDER BY a.created_at ASC, a.id ASC",
+    )
+    .bind(&user.id)
+    .fetch_all(&state.db)
+    .await
+    {
         Ok(rows) => rows,
         Err(error) => return app_error(error),
     };
 
-    let mut result = Vec::with_capacity(accounts.len());
-    for account in accounts {
-        let counts = match sqlx::query(
-            "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS active FROM schedules WHERE user_id = ? AND xiaomi_account_id = ?",
-        )
-        .bind(&user.id)
-        .bind(&account.id)
-        .fetch_one(&state.db)
-        .await
-        {
-            Ok(row) => row,
-            Err(error) => return app_error(error),
-        };
-        let last_step = match sqlx::query(
-            "SELECT rl.step_written FROM run_logs rl JOIN schedules s ON s.id = rl.schedule_id WHERE s.user_id = ? AND s.xiaomi_account_id = ? ORDER BY rl.executed_at DESC, rl.id DESC LIMIT 1",
-        )
-        .bind(&user.id)
-        .bind(&account.id)
-        .fetch_optional(&state.db)
-        .await
-        {
-            Ok(row) => row.and_then(|row| row.get("step_written")),
-            Err(error) => return app_error(error),
-        };
-        result.push(AccountResponse {
-            id: account.id,
-            nickname: account.nickname.unwrap_or_else(|| {
-                account
-                    .account
-                    .clone()
-                    .unwrap_or_else(|| "未命名账号".to_owned())
-            }),
-            account: account.account,
-            status: account.status.unwrap_or_else(|| "active".to_owned()),
-            last_sync_at: cron::timestamp_to_iso(account.last_sync_at),
-            last_error: account.last_error,
-            created_at: cron::timestamp_to_iso_or_raw(account.created_at),
-            updated_at: cron::timestamp_to_iso_or_raw(account.updated_at),
-            schedule_count: counts.get("total"),
-            active_schedule_count: counts.get("active"),
-            last_step,
-        });
-    }
+    let result = rows
+        .into_iter()
+        .map(|row| {
+            let account: Option<String> = row.get("account");
+            let nickname = row
+                .get::<Option<String>, _>("nickname")
+                .unwrap_or_else(|| account.clone().unwrap_or_else(|| "未命名账号".to_owned()));
+            AccountResponse {
+                id: row.get("id"),
+                nickname,
+                account,
+                status: row
+                    .get::<Option<String>, _>("status")
+                    .unwrap_or_else(|| "active".to_owned()),
+                last_sync_at: cron::timestamp_to_iso(row.get("last_sync_at")),
+                last_error: row.get("last_error"),
+                created_at: cron::timestamp_to_iso_or_raw(row.get("created_at")),
+                updated_at: cron::timestamp_to_iso_or_raw(row.get("updated_at")),
+                schedule_count: row.get("schedule_count"),
+                active_schedule_count: row.get("active_schedule_count"),
+                last_step: row.get("last_step"),
+            }
+        })
+        .collect::<Vec<_>>();
     no_store(result)
 }
 

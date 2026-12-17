@@ -45,20 +45,6 @@ pub async fn find_user_by_username(
     .await
 }
 
-pub async fn find_accounts_by_user(
-    pool: &SqlitePool,
-    user_id: &str,
-) -> Result<Vec<XiaomiAccountRow>, sqlx::Error> {
-    sqlx::query_as::<_, XiaomiAccountRow>(concat!(
-        "SELECT ",
-        xiaomi_account_columns!(),
-        " FROM xiaomi_accounts WHERE user_id = ? ORDER BY created_at ASC, id ASC"
-    ))
-    .bind(user_id)
-    .fetch_all(pool)
-    .await
-}
-
 pub async fn find_account_for_user(
     pool: &SqlitePool,
     id: &str,

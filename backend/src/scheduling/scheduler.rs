@@ -6,9 +6,9 @@ use std::{
     time::Duration,
 };
 
-use futures_util::future::join_all;
 use rand::RngExt;
 use sqlx::{Row, SqlitePool};
+use tokio::{sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -64,6 +64,8 @@ impl Scheduler {
     pub async fn run(self, stop: CancellationToken) {
         let poll_interval = positive_env("WORKER_POLL_INTERVAL_MS", DEFAULT_POLL_INTERVAL_MS);
         let concurrency = positive_env("WORKER_CONCURRENCY", DEFAULT_CONCURRENCY as u64) as usize;
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut inflight: JoinSet<()> = JoinSet::new();
         let mut interval = tokio::time::interval(Duration::from_millis(poll_interval));
         tracing::info!(
             poll_interval_ms = poll_interval,
@@ -74,15 +76,31 @@ impl Scheduler {
         loop {
             tokio::select! {
                 _ = stop.cancelled() => break,
-                _ = interval.tick() => {
-                    self.tick(concurrency).await;
+                Some(join_result) = inflight.join_next(), if !inflight.is_empty() => {
+                    if let Err(error) = join_result {
+                        tracing::error!(%error, event = "execution_task_panicked");
+                    }
+                    self.dispatch_pending(now_ms(), &semaphore, &mut inflight).await;
                 }
+                _ = interval.tick() => {
+                    self.tick(&semaphore, &mut inflight).await;
+                }
+            }
+        }
+        while let Some(join_result) = inflight.join_next().await {
+            if let Err(error) = join_result {
+                tracing::error!(%error, event = "execution_task_panicked");
             }
         }
         tracing::info!(event = "scheduler_stopped");
     }
 
-    async fn tick(&self, concurrency: usize) {
+    async fn tick(&self, semaphore: &Arc<Semaphore>, inflight: &mut JoinSet<()>) {
+        while let Some(join_result) = inflight.try_join_next() {
+            if let Err(error) = join_result {
+                tracing::error!(%error, event = "execution_task_panicked");
+            }
+        }
         let now = now_ms();
         let recovered = match recover_stale(&self.state.db, now).await {
             Ok(value) => value,
@@ -98,12 +116,12 @@ impl Scheduler {
                 return;
             }
         };
-        let processed = self.process_pending(now, concurrency).await;
+        let dispatched = self.dispatch_pending(now, semaphore, inflight).await;
         let pruned = self.prune_expired_history(now).await;
         if recovered.0 != 0
             || recovered.1 != 0
             || enqueued != 0
-            || processed != 0
+            || dispatched != 0
             || pruned.0 != 0
             || pruned.1 != 0
         {
@@ -111,7 +129,7 @@ impl Scheduler {
                 requeued = recovered.0,
                 failed = recovered.1,
                 enqueued,
-                processed,
+                dispatched,
                 pruned_logs = pruned.0,
                 pruned_executions = pruned.1,
                 event = "scheduler_tick"
@@ -137,32 +155,42 @@ impl Scheduler {
         }
     }
 
-    async fn process_pending(&self, now: i64, concurrency: usize) -> usize {
-        let mut claimed = Vec::with_capacity(concurrency);
-        for _ in 0..concurrency {
+    async fn dispatch_pending(
+        &self,
+        now: i64,
+        semaphore: &Arc<Semaphore>,
+        inflight: &mut JoinSet<()>,
+    ) -> usize {
+        let mut dispatched = 0;
+        while let Ok(permit) = semaphore.clone().try_acquire_owned() {
             match claim_next(&self.state.db, now).await {
-                Ok(Some(execution)) => claimed.push(execution),
-                Ok(None) => break,
+                Ok(Some(execution)) => {
+                    let scheduler = self.clone();
+                    inflight.spawn(async move {
+                        let result = scheduler.run_claimed(execution).await;
+                        tracing::info!(
+                            status = result.status,
+                            execution_id = %result.execution_id,
+                            step = ?result.step,
+                            error_code = ?result.error_code,
+                            event = "execution_finished"
+                        );
+                        drop(permit);
+                    });
+                    dispatched += 1;
+                }
+                Ok(None) => {
+                    drop(permit);
+                    break;
+                }
                 Err(error) => {
+                    drop(permit);
                     tracing::error!(%error, event = "scheduler_claim_failed");
                     break;
                 }
             }
         }
-        let count = claimed.len();
-        let tasks = claimed
-            .into_iter()
-            .map(|execution| self.run_claimed(execution));
-        for result in join_all(tasks).await {
-            tracing::info!(
-                status = result.status,
-                execution_id = %result.execution_id,
-                step = ?result.step,
-                error_code = ?result.error_code,
-                event = "execution_finished"
-            );
-        }
-        count
+        dispatched
     }
 
     async fn run_claimed(&self, execution: ClaimedExecution) -> ExecutionResult {
