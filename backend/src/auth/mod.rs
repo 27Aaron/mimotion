@@ -58,25 +58,20 @@ pub fn create_token(config: &Config, user: &UserRow) -> anyhow::Result<String> {
         iat: now,
         exp: now + SESSION_SECONDS as usize,
     };
-    encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(config.jwt_secret.as_bytes()),
-    )
-    .map_err(|error| anyhow::anyhow!("创建登录令牌失败: {error}"))
+    let key = EncodingKey::from_secret(config.jwt_secret.as_bytes())
+        .map_err(|error| anyhow::anyhow!("创建登录令牌失败: {error}"))?;
+    encode(&Header::new(Algorithm::HS256), &claims, &key)
+        .map_err(|error| anyhow::anyhow!("创建登录令牌失败: {error}"))
 }
 
 pub fn verify_token(config: &Config, token: &str) -> Option<Claims> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.set_issuer(&[JWT_ISSUER]);
     validation.set_audience(&[JWT_AUDIENCE]);
-    decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(config.jwt_secret.as_bytes()),
-        &validation,
-    )
-    .ok()
-    .map(|data| data.claims)
+    let key = DecodingKey::from_secret(config.jwt_secret.as_bytes()).ok()?;
+    decode::<Claims>(token, &key, &validation)
+        .ok()
+        .map(|data| data.claims)
 }
 
 pub async fn current_user(

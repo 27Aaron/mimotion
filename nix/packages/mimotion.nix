@@ -13,6 +13,7 @@ rustPlatform.buildRustPackage {
   src = ../../.;
   cargoLock.lockFile = ../../backend/Cargo.lock;
   buildAndTestSubdir = "backend";
+  dontCargoUseSystemLibs = true;
 
   postPatch = ''
     cp backend/Cargo.lock Cargo.lock
