@@ -33,6 +33,10 @@ struct DashboardLog {
 }
 
 pub async fn get(State(state): State<Arc<AppState>>, user: AuthUser) -> Response {
+    let mut transaction = match state.db.begin().await {
+        Ok(transaction) => transaction,
+        Err(error) => return app_error(error),
+    };
     let counts = match sqlx::query(
         "SELECT (SELECT COUNT(*) FROM xiaomi_accounts WHERE user_id = ?) AS account_count, (SELECT COUNT(*) FROM xiaomi_accounts WHERE user_id = ? AND status = 'active') AS active_account_count, (SELECT COUNT(*) FROM schedules WHERE user_id = ?) AS schedule_count, (SELECT COUNT(*) FROM schedules WHERE user_id = ? AND is_active = 1) AS active_schedule_count",
     )
@@ -40,7 +44,7 @@ pub async fn get(State(state): State<Arc<AppState>>, user: AuthUser) -> Response
     .bind(&user.id)
     .bind(&user.id)
     .bind(&user.id)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *transaction)
     .await
     {
         Ok(row) => row,
@@ -53,7 +57,7 @@ pub async fn get(State(state): State<Arc<AppState>>, user: AuthUser) -> Response
     )
     .bind(&user.id)
     .bind(today_start)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *transaction)
     .await
     {
         Ok(row) => row,
@@ -64,12 +68,13 @@ pub async fn get(State(state): State<Arc<AppState>>, user: AuthUser) -> Response
         "SELECT rl.id, rl.executed_at, rl.step_written, rl.status, rl.error_message FROM run_logs rl JOIN schedules s ON s.id = rl.schedule_id WHERE s.user_id = ? ORDER BY rl.executed_at DESC, rl.id DESC LIMIT 20",
     )
     .bind(&user.id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *transaction)
     .await
     {
         Ok(rows) => rows,
         Err(error) => return app_error(error),
     };
+    let _ = transaction.commit().await;
 
     let recent_logs = logs
         .into_iter()
@@ -95,10 +100,14 @@ pub async fn get(State(state): State<Arc<AppState>>, user: AuthUser) -> Response
 
 fn today_start_ms() -> i64 {
     let now = Utc::now().with_timezone(&Shanghai);
-    Shanghai
+    let local_midnight = Shanghai
         .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-        .single()
-        .expect("Asia/Shanghai midnight is unambiguous")
-        .with_timezone(&Utc)
-        .timestamp_millis()
+        .earliest()
+        .or_else(|| {
+            Shanghai
+                .with_ymd_and_hms(now.year(), now.month(), now.day(), 1, 0, 0)
+                .earliest()
+        })
+        .unwrap_or(now);
+    local_midnight.with_timezone(&Utc).timestamp_millis()
 }

@@ -9,12 +9,27 @@ export async function jsonRequest<T>(
   init?: RequestInit,
 ): Promise<T> {
   const response = await fetch(input, init)
-  const data = await response.json().catch(() => ({}))
   if (!response.ok) {
+    const data: unknown = await response.json().catch(() => null)
     if (response.status === 401 && stripLocale(window.location.pathname) !== '/login') {
       navigate('/login', currentLocale(), true)
     }
-    throw new Error((data as { error?: string }).error || '请求失败')
+    const message =
+      data && typeof data === 'object' && 'error' in data && typeof (data as { error?: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : '请求失败'
+    throw new Error(message || '请求失败')
   }
-  return data as T
+  if (response.status === 204) {
+    return undefined as T
+  }
+  const text = await response.text()
+  if (!text) {
+    return undefined as T
+  }
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new Error('响应格式无效')
+  }
 }

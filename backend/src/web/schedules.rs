@@ -226,7 +226,7 @@ pub async fn update(
     }
     let account_id = input
         .xiaomi_account_id
-        .unwrap_or(existing.xiaomi_account_id);
+        .unwrap_or_else(|| existing.xiaomi_account_id.clone());
     if !owned_account(&state, &user.id, &account_id).await {
         return json_error(StatusCode::NOT_FOUND, "小米账号不存在", "ACCOUNT_NOT_FOUND");
     }
@@ -239,6 +239,14 @@ pub async fn update(
     } else {
         None
     };
+    let should_discard_pending = !is_active
+        || account_id != existing.xiaomi_account_id
+        || expression != existing.cron_expression
+        || calendar_mode != existing.calendar_mode;
+    let mut transaction = match state.db.begin_with("BEGIN IMMEDIATE").await {
+        Ok(transaction) => transaction,
+        Err(error) => return app_error(error),
+    };
     if let Err(error) = sqlx::query(
         "UPDATE schedules SET xiaomi_account_id = ?, cron_expression = ?, calendar_mode = ?, min_step = ?, max_step = ?, is_active = ?, next_run_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
     )
@@ -250,11 +258,26 @@ pub async fn update(
     .bind(if is_active { 1_i64 } else { 0_i64 })
     .bind(next_run_at)
     .bind(now)
-    .bind(id)
-    .bind(user.id)
-    .execute(&state.db)
+    .bind(&id)
+    .bind(&user.id)
+    .execute(&mut *transaction)
     .await
     {
+        return app_error(error);
+    }
+    if should_discard_pending
+        && let Err(error) = sqlx::query(
+            "UPDATE run_executions SET status = 'discarded', finished_at = ?, updated_at = ?, error_code = 'SCHEDULE_UPDATED', error_message = 'Schedule was paused or modified before execution' WHERE schedule_id = ? AND status = 'pending'",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(&id)
+        .execute(&mut *transaction)
+        .await
+    {
+        return app_error(error);
+    }
+    if let Err(error) = transaction.commit().await {
         return app_error(error);
     }
     no_store(serde_json::json!({ "success": true }))
@@ -269,7 +292,7 @@ pub async fn delete(
         Ok(id) => id,
         Err(response) => return response,
     };
-    let mut transaction = match state.db.begin().await {
+    let mut transaction = match state.db.begin_with("BEGIN IMMEDIATE").await {
         Ok(transaction) => transaction,
         Err(error) => return app_error(error),
     };

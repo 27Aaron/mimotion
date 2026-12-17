@@ -18,38 +18,59 @@ pub struct LoginResult {
     pub user_id: Option<String>,
     pub device_id: Option<String>,
     pub error: Option<String>,
+    pub retryable: bool,
 }
 
 pub async fn login_account(client: &reqwest::Client, account: &str, password: &str) -> LoginResult {
     let (user, is_phone) = normalize_user(account);
     let device_id = uuid::Uuid::new_v4().simple().to_string();
-    let Some(access_token) = login_access_token(client, &user, password).await else {
-        return LoginResult {
-            success: false,
-            app_token: None,
-            login_token: None,
-            user_id: None,
-            device_id: None,
-            error: Some("登录获取 accessToken 失败".to_owned()),
-        };
+    let access_token = match login_access_token(client, &user, password).await {
+        Ok(Some(token)) => token,
+        Ok(None) => {
+            return LoginResult {
+                success: false,
+                app_token: None,
+                login_token: None,
+                user_id: None,
+                device_id: None,
+                error: Some("登录获取 accessToken 失败".to_owned()),
+                retryable: false,
+            };
+        }
+        Err(error) => {
+            return LoginResult {
+                success: false,
+                app_token: None,
+                login_token: None,
+                user_id: None,
+                device_id: None,
+                error: Some(error),
+                retryable: true,
+            };
+        }
     };
 
     match grant_login_tokens(client, &access_token, &device_id, is_phone).await {
-        Ok((login_token, app_token, user_id)) => LoginResult {
-            success: app_token.is_some(),
-            app_token,
-            login_token,
-            user_id,
-            device_id: Some(device_id),
-            error: None,
-        },
-        Err(error) => LoginResult {
+        Ok((login_token, app_token, user_id)) => {
+            let success = app_token.is_some() && user_id.is_some();
+            LoginResult {
+                success,
+                app_token,
+                login_token,
+                user_id,
+                device_id: Some(device_id),
+                error: (!success).then(|| "登录响应缺少必要令牌或用户 ID".to_owned()),
+                retryable: false,
+            }
+        }
+        Err((error, retryable)) => LoginResult {
             success: false,
             app_token: None,
             login_token: None,
             user_id: None,
             device_id: None,
             error: Some(error),
+            retryable,
         },
     }
 }
@@ -99,7 +120,7 @@ async fn login_access_token(
     client: &reqwest::Client,
     user: &str,
     password: &str,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let data = [
         ("emailOrPhone", user),
         ("password", password),
@@ -115,11 +136,13 @@ async fn login_access_token(
     let plaintext = form_urlencoded(&data);
     let mut buffer = vec![0_u8; plaintext.len() + 16];
     buffer[..plaintext.len()].copy_from_slice(plaintext.as_bytes());
-    let encrypted = Encryptor::<Aes128>::new_from_slices(HM_AES_KEY, HM_AES_IV)
+    let Ok(encrypted) = Encryptor::<Aes128>::new_from_slices(HM_AES_KEY, HM_AES_IV)
         .expect("fixed AES key and IV are valid")
         .encrypt_padded::<Pkcs7>(&mut buffer, plaintext.len())
-        .ok()?
-        .to_vec();
+        .map(|slice| slice.to_vec())
+    else {
+        return Ok(None);
+    };
 
     let response = client
         .post("https://api-user.zepp.com/v2/registrations/tokens")
@@ -139,25 +162,37 @@ async fn login_access_token(
         .body(encrypted)
         .send()
         .await
-        .ok()?;
-    if response.status().as_u16() != 303 {
-        return None;
+        .map_err(|error| format!("网络错误: {error}"))?;
+    let status = response.status().as_u16();
+    if status >= 500 || status == 429 {
+        return Err(format!("Zepp 登录服务暂时不可用 ({status})"));
     }
-    let location = response.headers().get(LOCATION)?.to_str().ok()?;
-    let url = Url::parse(location).ok()?;
+    if status != 303 {
+        return Ok(None);
+    }
+    let Some(location) = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return Ok(None);
+    };
+    let Ok(url) = Url::parse(location) else {
+        return Ok(None);
+    };
     let mut access = None;
     let mut error = None;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
-            "access" => access = Some(value.into_owned()),
+            "access" if !value.is_empty() => access = Some(value.into_owned()),
             "error" => error = Some(value.into_owned()),
             _ => {}
         }
     }
     if error.is_some() {
-        return None;
+        return Ok(None);
     }
-    access
+    Ok(access)
 }
 
 async fn grant_login_tokens(
@@ -165,12 +200,12 @@ async fn grant_login_tokens(
     access_token: &str,
     device_id: &str,
     is_phone: bool,
-) -> Result<(Option<String>, Option<String>, Option<String>), String> {
+) -> Result<(Option<String>, Option<String>, Option<String>), (String, bool)> {
     let mut data = if is_phone {
         Vec::new()
     } else {
         vec![
-            ("allow_registration=", "false".to_owned()),
+            ("allow_registration", "false".to_owned()),
             ("app_name", APP_NAME.to_owned()),
             ("app_version", APP_VERSION.to_owned()),
             ("code", access_token.to_owned()),
@@ -200,36 +235,49 @@ async fn grant_login_tokens(
             ("third_name", "huami_phone".to_owned()),
         ]);
     }
-    let response =
-        post_form_owned(client, "https://account.huami.com/v2/client/login", &data).await?;
-    let payload = response
-        .json::<Value>()
+    let response = post_form_owned(client, "https://account.huami.com/v2/client/login", &data)
         .await
-        .map_err(|error| format!("客户端登录响应解析失败: {error}"))?;
+        .map_err(|error| (error, true))?;
+    let status = response.status().as_u16();
+    if status >= 500 || status == 429 {
+        return Err((format!("客户端登录服务暂时不可用 ({status})"), true));
+    }
+    let payload = response.json::<Value>().await.map_err(|error| {
+        let retryable = error.is_timeout() || error.is_body();
+        (format!("客户端登录响应解析失败: {error}"), retryable)
+    })?;
     if payload.get("result").and_then(Value::as_str) != Some("ok") {
-        return Err(format!(
-            "客户端登录失败: {}",
-            payload
-                .get("result")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
+        return Err((
+            format!(
+                "客户端登录失败: {}",
+                payload
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            ),
+            false,
         ));
     }
-    token_info(&payload).ok_or_else(|| "无 token_info".to_owned())
+    token_info(&payload).ok_or_else(|| ("无 token_info".to_owned(), false))
 }
 
 fn token_info(payload: &Value) -> Option<(Option<String>, Option<String>, Option<String>)> {
     let info = payload.get("token_info")?;
+    let user_id = info.get("user_id").and_then(|value| match value {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
     Some((
         info.get("login_token")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned),
         info.get("app_token")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned),
-        info.get("user_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        user_id,
     ))
 }
 
@@ -286,11 +334,17 @@ fn form_urlencoded(data: &[(&str, &str)]) -> String {
 }
 
 fn normalize_user(value: &str) -> (String, bool) {
-    let user = if value.starts_with("+86") || value.contains('@') {
-        value.to_owned()
+    let trimmed = value.trim();
+    if trimmed.contains('@') {
+        return (trimmed.to_owned(), false);
+    }
+    let user = if trimmed.starts_with("+86") {
+        trimmed.to_owned()
     } else {
-        format!("+86{value}")
+        format!("+86{trimmed}")
     };
-    let is_phone = user.starts_with("+86");
-    (user, is_phone)
+    (user, true)
 }
+
+#[cfg(test)]
+mod tests;

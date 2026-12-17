@@ -170,18 +170,23 @@ impl Scheduler {
         let account = find_account_by_id(&self.state.db, &execution.xiaomi_account_id).await;
 
         let (schedule, account) = match (schedule, account) {
-            (Ok(Some(schedule)), Ok(Some(account))) if schedule.user_id == account.user_id => {
+            (Ok(Some(schedule)), Ok(Some(account)))
+                if schedule.user_id == account.user_id
+                    && schedule.is_active.unwrap_or_default() != 0
+                    && schedule.xiaomi_account_id == execution.xiaomi_account_id
+                    && schedule.min_step <= schedule.max_step =>
+            {
                 (schedule, account)
             }
             _ => {
                 let _ = finalize_running_execution(
                     &self.state.db,
-                    &execution.id,
-                    "failed",
+                    &execution,
+                    "discarded",
                     now_ms(),
                     execution.target_step,
                     Some("INVALID_EXECUTION_DATA"),
-                    Some("Schedule or Xiaomi account no longer exists or ownership does not match"),
+                    Some("Schedule is inactive, reassigned, or no longer valid"),
                 )
                 .await;
                 return ExecutionResult {
@@ -216,7 +221,8 @@ impl Scheduler {
         let sync_result =
             xiaomi::sync_account(&self.state.config, &self.state.http, &credentials, step).await;
         if let Some(update) = &sync_result.credential_update
-            && let Err(error) = persist_credentials(&self.state.db, &account.id, update).await
+            && let Err(error) =
+                persist_credentials(&self.state.db, &account.id, account.updated_at, update).await
         {
             tracing::error!(%error, account_id = %account.id, event = "credential_update_failed");
         }
@@ -235,6 +241,7 @@ impl Scheduler {
             if let Err(error) = retry_execution(
                 &self.state.db,
                 &execution.id,
+                execution.attempt,
                 completed_at,
                 error_code.as_deref().unwrap_or("RETRYABLE_ERROR"),
                 error_message
@@ -263,7 +270,7 @@ impl Scheduler {
             &schedule.calendar_mode,
             completed_at,
         );
-        if let Err(error) = finish_success_or_failure(
+        match finish_success_or_failure(
             &self.state.db,
             &execution,
             &schedule,
@@ -279,13 +286,29 @@ impl Scheduler {
         )
         .await
         {
-            tracing::error!(%error, execution_id = %execution.id, event = "execution_persist_failed");
-            return ExecutionResult {
-                status: "failed",
-                execution_id: execution.id,
-                step: Some(step),
-                error_code: Some("PERSIST_FAILED".to_owned()),
-            };
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    attempt = execution.attempt,
+                    event = "execution_stale_finalize_skipped"
+                );
+                return ExecutionResult {
+                    status: "stale",
+                    execution_id: execution.id,
+                    step: Some(step),
+                    error_code: Some("STALE_ATTEMPT".to_owned()),
+                };
+            }
+            Err(error) => {
+                tracing::error!(%error, execution_id = %execution.id, event = "execution_persist_failed");
+                return ExecutionResult {
+                    status: "failed",
+                    execution_id: execution.id,
+                    step: Some(step),
+                    error_code: Some("PERSIST_FAILED".to_owned()),
+                };
+            }
         }
 
         notify_result(
@@ -351,7 +374,7 @@ async fn enqueue_current_minute(pool: &SqlitePool, now: i64) -> Result<u64, sqlx
 
 async fn recover_stale(pool: &SqlitePool, now: i64) -> Result<(u64, u64), sqlx::Error> {
     let stale_before = now - STALE_EXECUTION_MS;
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let requeued = sqlx::query(
         "UPDATE run_executions SET status = 'pending', started_at = NULL, updated_at = ?, error_code = 'WORKER_TIMEOUT', error_message = 'Worker stopped before finishing the execution' WHERE status = 'running' AND updated_at < ? AND attempt < ?",
     )
@@ -361,22 +384,68 @@ async fn recover_stale(pool: &SqlitePool, now: i64) -> Result<(u64, u64), sqlx::
     .execute(&mut *transaction)
     .await?
     .rows_affected();
-    let failed = sqlx::query(
-        "UPDATE run_executions SET status = 'failed', finished_at = ?, updated_at = ?, error_code = 'WORKER_TIMEOUT', error_message = 'Execution exceeded the retry limit after worker timeouts' WHERE status = 'running' AND updated_at < ? AND attempt >= ?",
+
+    let timed_out_rows = sqlx::query(
+        "SELECT e.id, e.schedule_id, s.cron_expression, s.calendar_mode FROM run_executions e LEFT JOIN schedules s ON s.id = e.schedule_id WHERE e.status = 'running' AND e.updated_at < ? AND e.attempt >= ?",
     )
-    .bind(now)
-    .bind(now)
     .bind(stale_before)
     .bind(MAX_ATTEMPTS)
-    .execute(&mut *transaction)
-    .await?
-    .rows_affected();
+    .fetch_all(&mut *transaction)
+    .await?;
+
+    let timeout_message = "Execution exceeded the retry limit after worker timeouts";
+    let mut failed = 0_u64;
+    for row in timed_out_rows {
+        let execution_id: String = row.try_get("id")?;
+        let schedule_id: String = row.try_get("schedule_id")?;
+        let cron_expression: Option<String> = row.try_get("cron_expression")?;
+        let calendar_mode: Option<String> = row.try_get("calendar_mode")?;
+
+        let updated = sqlx::query(
+            "UPDATE run_executions SET status = 'failed', finished_at = ?, updated_at = ?, error_code = 'WORKER_TIMEOUT', error_message = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(timeout_message)
+        .bind(&execution_id)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            continue;
+        }
+        failed += 1;
+
+        if let (Some(cron_expression), Some(calendar_mode)) = (cron_expression, calendar_mode) {
+            sqlx::query(
+                "INSERT INTO run_logs (id, schedule_id, executed_at, step_written, status, error_message) VALUES (?, ?, ?, NULL, 'failed', ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&schedule_id)
+            .bind(now)
+            .bind(timeout_message)
+            .execute(&mut *transaction)
+            .await?;
+
+            let next_run_at =
+                cron::next_occurrence_for_calendar_mode(&cron_expression, &calendar_mode, now);
+            sqlx::query(
+                "UPDATE schedules SET last_run_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(now)
+            .bind(next_run_at)
+            .bind(now)
+            .bind(&schedule_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+    }
     transaction.commit().await?;
     Ok((requeued, failed))
 }
 
 async fn claim_next(pool: &SqlitePool, now: i64) -> Result<Option<ClaimedExecution>, sqlx::Error> {
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let row = sqlx::query(
         "SELECT candidate.id, candidate.schedule_id, candidate.xiaomi_account_id, candidate.attempt, candidate.target_step FROM run_executions candidate WHERE candidate.status = 'pending' AND candidate.attempt < ? AND NOT EXISTS (SELECT 1 FROM run_executions running WHERE running.xiaomi_account_id = candidate.xiaomi_account_id AND running.status = 'running') ORDER BY candidate.scheduled_for ASC, candidate.created_at ASC LIMIT 1",
     )
@@ -439,33 +508,36 @@ async fn set_target_step(
 async fn retry_execution(
     pool: &SqlitePool,
     execution_id: &str,
+    attempt: i64,
     now: i64,
     error_code: &str,
     error_message: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE run_executions SET status = 'pending', started_at = NULL, updated_at = ?, error_code = ?, error_message = ? WHERE id = ? AND status = 'running'",
+) -> Result<bool, sqlx::Error> {
+    let rows = sqlx::query(
+        "UPDATE run_executions SET status = 'pending', started_at = NULL, updated_at = ?, error_code = ?, error_message = ? WHERE id = ? AND status = 'running' AND attempt = ?",
     )
     .bind(now)
     .bind(error_code)
     .bind(error_message)
     .bind(execution_id)
+    .bind(attempt)
     .execute(pool)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
 }
 
 async fn finalize_running_execution<'e, E: sqlx::Executor<'e, Database = sqlx::Sqlite>>(
     executor: E,
-    execution_id: &str,
+    execution: &ClaimedExecution,
     status: &str,
     now: i64,
     target_step: Option<i64>,
     error_code: Option<&str>,
     error_message: Option<&str>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE run_executions SET status = ?, target_step = COALESCE(target_step, ?), finished_at = ?, updated_at = ?, error_code = ?, error_message = ? WHERE id = ? AND status = 'running'",
+) -> Result<bool, sqlx::Error> {
+    let rows = sqlx::query(
+        "UPDATE run_executions SET status = ?, target_step = COALESCE(target_step, ?), finished_at = ?, updated_at = ?, error_code = ?, error_message = ? WHERE id = ? AND status = 'running' AND attempt = ?",
     )
     .bind(status)
     .bind(target_step)
@@ -473,10 +545,12 @@ async fn finalize_running_execution<'e, E: sqlx::Executor<'e, Database = sqlx::S
     .bind(now)
     .bind(error_code)
     .bind(error_message)
-    .bind(execution_id)
+    .bind(&execution.id)
+    .bind(execution.attempt)
     .execute(executor)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
 }
 
 async fn finish_success_or_failure(
@@ -485,11 +559,11 @@ async fn finish_success_or_failure(
     schedule: &ScheduleRow,
     account: &XiaomiAccountRow,
     completion: Completion<'_>,
-) -> Result<(), sqlx::Error> {
-    let mut transaction = pool.begin().await?;
-    finalize_running_execution(
+) -> Result<bool, sqlx::Error> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let finalized = finalize_running_execution(
         &mut *transaction,
-        &execution.id,
+        execution,
         completion.status,
         completion.now,
         Some(completion.step),
@@ -497,6 +571,10 @@ async fn finish_success_or_failure(
         completion.error_message,
     )
     .await?;
+    if !finalized {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
     sqlx::query(
         "INSERT INTO run_logs (id, schedule_id, executed_at, step_written, status, error_message) VALUES (?, ?, ?, ?, ?, ?)",
     )
@@ -540,7 +618,7 @@ async fn finish_success_or_failure(
     .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 struct Completion<'a> {
@@ -555,10 +633,11 @@ struct Completion<'a> {
 async fn persist_credentials(
     pool: &SqlitePool,
     account_id: &str,
+    expected_updated_at: i64,
     update: &xiaomi::CredentialUpdate,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE xiaomi_accounts SET token_data = ?, token_iv = ?, login_token_data = COALESCE(?, login_token_data), login_token_iv = COALESCE(?, login_token_iv), password_data = COALESCE(?, password_data), password_iv = COALESCE(?, password_iv), device_id = COALESCE(?, device_id), xiaomi_user_id = COALESCE(?, xiaomi_user_id), updated_at = ? WHERE id = ?",
+        "UPDATE xiaomi_accounts SET token_data = ?, token_iv = ?, login_token_data = COALESCE(?, login_token_data), login_token_iv = COALESCE(?, login_token_iv), password_data = COALESCE(?, password_data), password_iv = COALESCE(?, password_iv), device_id = COALESCE(?, device_id), xiaomi_user_id = COALESCE(?, xiaomi_user_id), updated_at = ? WHERE id = ? AND updated_at = ?",
     )
     .bind(&update.token_data)
     .bind(&update.token_iv)
@@ -570,6 +649,7 @@ async fn persist_credentials(
     .bind(&update.xiaomi_user_id)
     .bind(now_ms())
     .bind(account_id)
+    .bind(expected_updated_at)
     .execute(pool)
     .await?;
     Ok(())

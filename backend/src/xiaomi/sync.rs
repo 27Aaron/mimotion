@@ -122,12 +122,13 @@ pub async fn sync_account(
             steps,
         )
         .await;
-        let token_expired = result.error_code == Some(ZeppErrorCode::TokenExpired);
-        return AccountSyncResult {
-            set_step: result,
-            credential_update: Some(credential_update),
-            token_expired,
-        };
+        if result.error_code != Some(ZeppErrorCode::TokenExpired) {
+            return AccountSyncResult {
+                set_step: result,
+                credential_update: Some(credential_update),
+                token_expired: false,
+            };
+        }
     }
 
     if let (Some(account), Some(data), Some(iv)) = (
@@ -146,7 +147,7 @@ pub async fn sync_account(
                 relogin.login_token.as_deref(),
                 Some(password.as_str()),
                 relogin.device_id.clone(),
-                relogin.device_id.clone(),
+                credentials.device_id.clone(),
                 relogin.user_id.clone(),
             );
             result = set_steps(
@@ -172,16 +173,21 @@ pub async fn sync_account(
                 token_expired,
             };
         }
+        let (error_code, retryable, token_expired) = if relogin.retryable {
+            (ZeppErrorCode::NetworkError, true, false)
+        } else {
+            (ZeppErrorCode::TokenExpired, false, true)
+        };
         return AccountSyncResult {
             set_step: failed_result(
                 relogin
                     .error
                     .unwrap_or_else(|| "小米账号重新登录失败".to_owned()),
-                ZeppErrorCode::TokenExpired,
-                false,
+                error_code,
+                retryable,
             ),
             credential_update: None,
-            token_expired: true,
+            token_expired,
         };
     }
 

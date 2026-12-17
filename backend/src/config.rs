@@ -26,7 +26,9 @@ impl Config {
             .with_context(|| format!("MIMOTION_HOST 必须是有效 IP 地址，当前值为 {host}"))?;
 
         let database_path = PathBuf::from(env_or("DATABASE_URL", "./data/mimotion.db"));
-        if let Some(parent) = database_path.parent() {
+        if let Some(parent) = database_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建数据库目录 {} 失败", parent.display()))?;
         }
@@ -41,19 +43,31 @@ impl Config {
             bail!("ENCRYPTION_KEY 必须是 64 位十六进制字符串");
         }
 
+        let admin_username = env_or("ADMIN_USERNAME", "admin").trim().to_owned();
+        if admin_username.len() < 2 || admin_username.len() > 32 {
+            bail!("ADMIN_USERNAME 长度需在 2-32 字节之间");
+        }
+        let admin_password = env_or("ADMIN_PASSWORD", "password");
+        if admin_password.is_empty() || admin_password.len() > 72 {
+            bail!("ADMIN_PASSWORD 长度需在 1-72 字节之间");
+        }
+
         Ok(Self {
             web_bind_address: SocketAddr::new(ip, port),
             database_path,
             jwt_secret,
             encryption_key,
-            admin_username: env_or("ADMIN_USERNAME", "admin"),
-            admin_password: env_or("ADMIN_PASSWORD", "password"),
+            admin_username,
+            admin_password,
         })
     }
 }
 
 fn env_or(name: &str, fallback: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| fallback.to_owned())
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 fn required(name: &str) -> anyhow::Result<String> {

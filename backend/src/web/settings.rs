@@ -34,10 +34,20 @@ pub struct UpdateSettingsRequest {
     username: Option<String>,
     password: Option<String>,
     current_password: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     bark_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     telegram_bot_token: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     telegram_chat_id: Option<Option<String>>,
     locale: Option<String>,
+}
+
+fn deserialize_nullable_field<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,16 +121,15 @@ pub async fn update(
         }
     }
 
-    let password_changed = input.password.is_some();
-    let password_hash = if let Some(password) = input.password {
+    let new_password_hash = if let Some(password) = input.password {
         if password.len() < 8
-            || password.len() > 128
+            || password.len() > 72
             || !password.chars().any(|char| char.is_ascii_alphabetic())
             || !password.chars().any(|char| char.is_ascii_digit())
         {
             return json_error(
                 StatusCode::BAD_REQUEST,
-                "新密码需 8-128 位，包含字母和数字",
+                "新密码需 8-72 位，包含字母和数字",
                 "PASSWORD_INVALID",
             );
         }
@@ -143,12 +152,13 @@ pub async fn update(
             Err(error) => return app_error(error),
         }
         match auth::hash_password(password).await {
-            Ok(value) => value,
+            Ok(value) => Some(value),
             Err(error) => return app_error(error),
         }
     } else {
-        existing.password_hash.clone()
+        None
     };
+    let password_changed = new_password_hash.is_some();
 
     let bark = match input.bark_url {
         Some(value) => {
@@ -181,7 +191,10 @@ pub async fn update(
             let value = value
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty());
-            if value.as_ref().is_some_and(|value| value.len() > 128) {
+            if value
+                .as_deref()
+                .is_some_and(|value| !notifications::is_valid_telegram_bot_token(value))
+            {
                 return json_error(
                     StatusCode::BAD_REQUEST,
                     "Telegram Bot Token 格式无效",
@@ -224,10 +237,10 @@ pub async fn update(
     let now = now_ms();
 
     if let Err(error) = sqlx::query(
-        "UPDATE users SET username = ?, password_hash = ?, locale = ?, bark_url = ?, bark_url_data = ?, bark_url_iv = ?, telegram_bot_token = ?, telegram_bot_token_data = ?, telegram_bot_token_iv = ?, telegram_chat_id = ?, updated_at = ? WHERE id = ?",
+        "UPDATE users SET username = ?, password_hash = COALESCE(?, password_hash), locale = ?, bark_url = ?, bark_url_data = ?, bark_url_iv = ?, telegram_bot_token = ?, telegram_bot_token_data = ?, telegram_bot_token_iv = ?, telegram_chat_id = ?, updated_at = ? WHERE id = ?",
     )
     .bind(username)
-    .bind(password_hash)
+    .bind(new_password_hash)
     .bind(locale)
     .bind(bark.legacy)
     .bind(bark.data)
@@ -241,6 +254,9 @@ pub async fn update(
     .execute(&state.db)
     .await
     {
+        if is_unique_violation(&error) {
+            return json_error(StatusCode::BAD_REQUEST, "用户名已被使用", "USERNAME_IN_USE");
+        }
         return app_error(error);
     }
 
@@ -290,8 +306,14 @@ pub async fn test_push(
         }
         "telegram" => {
             let (Some(token), Some(chat_id)) = (
-                input.telegram_bot_token.filter(|value| !value.is_empty()),
-                input.telegram_chat_id.filter(|value| !value.is_empty()),
+                input
+                    .telegram_bot_token
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                input
+                    .telegram_chat_id
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
             ) else {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -299,6 +321,20 @@ pub async fn test_push(
                     "PUSH_TELEGRAM_REQUIRED",
                 );
             };
+            if !notifications::is_valid_telegram_bot_token(&token) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Telegram Bot Token 格式无效",
+                    "TELEGRAM_TOKEN_INVALID",
+                );
+            }
+            if chat_id.len() > 64 {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Telegram Chat ID 格式无效",
+                    "TELEGRAM_CHAT_ID_INVALID",
+                );
+            }
             let message = PushMessage {
                 title: "MiMotion 测试推送",
                 body: "如果你看到这条消息，说明 Telegram 推送配置成功！",
@@ -350,3 +386,12 @@ fn store_secret(config: &Config, value: Option<String>) -> Result<StoredSecret, 
         }),
     }
 }
+
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|db_error| db_error.is_unique_violation())
+}
+
+#[cfg(test)]
+mod tests;

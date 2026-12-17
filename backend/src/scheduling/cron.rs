@@ -8,15 +8,7 @@ pub const CHINA_WORKDAY_CALENDAR_MODE: &str = "china_workday";
 
 pub fn normalize(expression: &str) -> Option<String> {
     let normalized = expression.split_whitespace().collect::<Vec<_>>().join(" ");
-    let fields = normalized.split(' ').collect::<Vec<_>>();
-    if fields.len() != 5
-        || !fields
-            .iter()
-            .enumerate()
-            .all(|(index, field)| valid_field(field, FIELD_RANGES[index]))
-    {
-        return None;
-    }
+    CronMask::compile(&normalized)?;
     Some(normalized)
 }
 
@@ -48,23 +40,15 @@ pub fn matches(expression: &str, timestamp_ms: i64) -> bool {
     let Some(date) = DateTime::<Utc>::from_timestamp_millis(timestamp_ms) else {
         return false;
     };
-    let local = date.with_timezone(&Shanghai);
-    let fields = expression.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 5 {
+    let Some(mask) = CronMask::compile(expression) else {
         return false;
-    }
-
-    let values = [
-        local.minute(),
-        local.hour(),
-        local.day(),
-        local.month(),
-        local.weekday().num_days_from_sunday(),
-    ];
-    fields
-        .iter()
-        .enumerate()
-        .all(|(index, field)| matches_field(field, values[index]))
+    };
+    let local = date.with_timezone(&Shanghai);
+    mask.minutes[local.minute() as usize]
+        && mask.hours[local.hour() as usize]
+        && mask.days[local.day() as usize]
+        && mask.months[local.month() as usize]
+        && mask.weekdays[local.weekday().num_days_from_sunday() as usize]
 }
 
 pub fn matches_schedule(expression: &str, calendar_mode: &str, timestamp_ms: i64) -> bool {
@@ -95,23 +79,73 @@ impl CronMask {
             return None;
         }
         Some(Self {
-            minutes: mask::<60>(fields[0], 0, 59),
-            hours: mask::<24>(fields[1], 0, 23),
-            days: mask::<32>(fields[2], 1, 31),
-            months: mask::<13>(fields[3], 1, 12),
-            weekdays: mask::<7>(fields[4], 0, 6),
+            minutes: parse_field_mask::<60>(fields[0], FIELD_RANGES[0], false)?,
+            hours: parse_field_mask::<24>(fields[1], FIELD_RANGES[1], false)?,
+            days: parse_field_mask::<32>(fields[2], FIELD_RANGES[2], false)?,
+            months: parse_field_mask::<13>(fields[3], FIELD_RANGES[3], false)?,
+            weekdays: parse_field_mask::<7>(fields[4], FIELD_RANGES[4], true)?,
         })
     }
 }
 
-fn mask<const N: usize>(field: &str, min: u32, max: u32) -> [bool; N] {
-    let mut values = [false; N];
-    for value in min..=max {
-        if matches_field(field, value) {
-            values[value as usize] = true;
-        }
+fn parse_field_mask<const N: usize>(
+    field: &str,
+    (min, max): (u32, u32),
+    is_weekday: bool,
+) -> Option<[bool; N]> {
+    if field.is_empty() {
+        return None;
     }
-    values
+    let mut values = [false; N];
+    let mut any = false;
+    for part in field.split(',') {
+        if part.is_empty() {
+            return None;
+        }
+        if part == "*" {
+            let upper = if is_weekday { 6 } else { max };
+            for value in min..=upper {
+                values[value as usize] = true;
+                any = true;
+            }
+            continue;
+        }
+        if let Some(step) = part.strip_prefix("*/") {
+            let step = step.parse::<u32>().ok()?;
+            if step == 0 {
+                return None;
+            }
+            let upper = if is_weekday { 6 } else { max };
+            for value in min..=upper {
+                if value.is_multiple_of(step) {
+                    values[value as usize] = true;
+                    any = true;
+                }
+            }
+            continue;
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            let start = start.parse::<u32>().ok()?;
+            let end = end.parse::<u32>().ok()?;
+            if start > end || start < min || end > max {
+                return None;
+            }
+            for value in start..=end {
+                let slot = if is_weekday { value % 7 } else { value };
+                values[slot as usize] = true;
+                any = true;
+            }
+            continue;
+        }
+        let value = part.parse::<u32>().ok()?;
+        if value < min || value > max {
+            return None;
+        }
+        let slot = if is_weekday { value % 7 } else { value };
+        values[slot as usize] = true;
+        any = true;
+    }
+    any.then_some(values)
 }
 
 pub fn at_most_once_per_day(expression: &str) -> bool {
@@ -236,51 +270,6 @@ fn is_china_workday(timestamp_ms: i64) -> bool {
         local_date.day() as u8,
     );
     chinese_holiday(ymd).is_workday()
-}
-
-fn valid_field(field: &str, (min, max): (u32, u32)) -> bool {
-    if field.is_empty() {
-        return false;
-    }
-    field.split(',').all(|part| {
-        if part == "*" {
-            return true;
-        }
-        if let Some(step) = part.strip_prefix("*/") {
-            return step.parse::<u32>().is_ok_and(|value| value > 0);
-        }
-        if let Some((start, end)) = part.split_once('-') {
-            return start
-                .parse::<u32>()
-                .ok()
-                .zip(end.parse::<u32>().ok())
-                .is_some_and(|(start, end)| start <= end && start >= min && end <= max);
-        }
-        part.parse::<u32>()
-            .is_ok_and(|value| value >= min && value <= max)
-    })
-}
-
-fn matches_field(field: &str, current: u32) -> bool {
-    if field == "*" {
-        return true;
-    }
-    field.split(',').any(|part| {
-        if let Some(step) = part.strip_prefix("*/") {
-            return step
-                .parse::<u32>()
-                .ok()
-                .is_some_and(|step| step > 0 && current.is_multiple_of(step));
-        }
-        if let Some((start, end)) = part.split_once('-') {
-            return start
-                .parse::<u32>()
-                .ok()
-                .zip(end.parse::<u32>().ok())
-                .is_some_and(|(start, end)| current >= start && current <= end);
-        }
-        part.parse::<u32>().is_ok_and(|value| value == current)
-    })
 }
 
 pub fn timestamp_to_iso(timestamp_ms: Option<i64>) -> Option<String> {
@@ -419,15 +408,20 @@ mod tests {
     }
 
     #[test]
-    fn matches_sunday_as_zero_and_never_as_seven() {
+    fn matches_sunday_as_both_zero_and_seven() {
         assert_eq!(
             next_occurrence("0 9 * * 0", shanghai(2026, 8, 29, 9, 0)),
             Some(shanghai(2026, 8, 30, 9, 0))
         );
         assert_eq!(
             next_occurrence("0 9 * * 7", shanghai(2026, 8, 29, 9, 0)),
-            None
+            Some(shanghai(2026, 8, 30, 9, 0))
         );
+        assert_eq!(
+            next_occurrence("0 9 * * 5-7", shanghai(2026, 8, 29, 9, 0)),
+            Some(shanghai(2026, 8, 30, 9, 0))
+        );
+        assert!(matches("0 9 * * 7", shanghai(2026, 8, 30, 9, 0)));
     }
 
     #[test]
@@ -469,8 +463,17 @@ mod tests {
             "0,30 9 * * *",
             "0 9,18 * * *",
             "0 */2 * * *",
+            "*,5 9 * * *",
+            "*,* 9 * * *",
         ] {
             assert!(!at_most_once_per_day(expression), "{expression}");
         }
+    }
+
+    #[test]
+    fn treats_wildcard_inside_comma_list_and_empty_steps_consistently() {
+        assert!(matches("*,5 9 * * *", shanghai(2026, 8, 31, 9, 17)));
+        assert!(matches("*,* 9 * * *", shanghai(2026, 8, 31, 9, 17)));
+        assert!(normalize("0 9 */40 * *").is_none());
     }
 }
