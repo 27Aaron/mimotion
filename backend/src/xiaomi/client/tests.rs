@@ -61,11 +61,31 @@ proptest! {
         );
 
         // Exact step count and Shanghai date must appear in data_json.
+        let data_json = body
+            .split_once("&data_json=")
+            .map(|(_, value)| value)
+            .expect("body must contain data_json");
         let expected_date = now.with_timezone(&Shanghai).format("%Y-%m-%d").to_string();
         let expected_steps = format!("%5C%22ttl%5C%22%3A{steps}");
         let expected_date_token = format!("%22date%22%3A%22{expected_date}%22");
-        prop_assert!(body.contains(&expected_steps));
-        prop_assert!(body.contains(&expected_date_token));
-        prop_assert!(!body.contains("2021-08-07"));
+        prop_assert!(data_json.contains(&expected_steps));
+        prop_assert!(data_json.contains(&expected_date_token));
+        prop_assert_eq!(
+            data_json.contains("2021-08-07"),
+            expected_date == "2021-08-07"
+        );
     }
+}
+
+#[test]
+fn handles_template_placeholder_date_in_shanghai_timezone() {
+    // 2021-08-06 16:00:00 UTC == 2021-08-07 00:00:00 Asia/Shanghai
+    let now = DateTime::<Utc>::from_timestamp(1_628_265_600, 0).unwrap();
+    let (_, body) = build_set_steps_request("", "2021-08-07", 1, now, "0");
+    let data_json = body
+        .split_once("&data_json=")
+        .map(|(_, value)| value)
+        .expect("body must contain data_json");
+    assert!(data_json.contains("%22date%22%3A%222021-08-07%22"));
+    assert_eq!(data_json.matches("2021-08-07").count(), 1);
 }
