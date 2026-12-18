@@ -47,6 +47,7 @@ backend/
   src/
     main.rs                  # 单进程入口
     lib.rs                   # 模块组装入口
+    cli.rs                   # 命令行参数解析（--help / --version）
     config.rs                # 环境变量和服务配置
     state.rs                 # 共享应用状态
     util.rs                  # 公共工具（now_ms 等）

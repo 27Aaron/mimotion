@@ -1,16 +1,52 @@
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+    sync::Arc,
+};
 
 use anyhow::Context;
+use mimotion::cli::{self, CliAction};
 use mimotion::scheduling::Scheduler;
 use mimotion::{config::Config, state::AppState, storage::db, web};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
+    match cli::parse_args(std::env::args_os().skip(1)) {
+        Ok(CliAction::Help) => {
+            let _ = io::stdout().write_all(cli::help_text().as_bytes());
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::Version) => {
+            let _ = writeln!(io::stdout(), "{}", cli::version_text());
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "{error}");
+            return ExitCode::from(2);
+        }
+        Ok(CliAction::Run) => {}
+    }
+
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("初始化异步运行时失败")
+        .and_then(|runtime| runtime.block_on(run()));
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     init_tracing();
 
