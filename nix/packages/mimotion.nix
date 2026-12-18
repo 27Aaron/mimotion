@@ -35,7 +35,7 @@ rustPlatform.buildRustPackage {
   meta = with lib; {
     description = "Xiaomi/Zepp auto step counter service";
     homepage = "https://github.com/27Aaron/mimotion";
-    license = licenses.wtfpl;
+    license = licenses.gpl3Only;
     mainProgram = "mimotion";
     platforms = supportedSystems;
   };

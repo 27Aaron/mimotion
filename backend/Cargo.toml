@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 build = "build.rs"
 description = "MiMotion Xiaomi/Zepp auto step sync service"
-license = "WTFPL"
+license = "GPL-3.0-only"
 
 [lib]
 path = "src/lib.rs"
