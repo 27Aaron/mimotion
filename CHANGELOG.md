@@ -1,5 +1,15 @@
 # 更新日志
 
+## [4.1.0] - 2026-12-18
+
+### 新增
+
+- 二进制新增 `-h` / `--help` 和 `-V` / `--version` 命令行参数：可在不配置环境变量的情况下查看帮助说明与版本号，传入未知或多余参数时以退出码 `2` 报错提示。
+
+### 变更
+
+- 许可证由 MIT 改为 GPL-3.0-only。
+
 ## [4.0.2] - 2026-12-17
 
 ### 变更
@@ -151,6 +161,7 @@
 - 中文和英文界面，以及明暗主题。
 - Docker Compose、NixOS 模块和 Home Manager 模块。
 
+[4.1.0]: https://github.com/27Aaron/mimotion/compare/v4.0.2...v4.1.0
 [4.0.2]: https://github.com/27Aaron/mimotion/compare/v4.0.1...v4.0.2
 [4.0.1]: https://github.com/27Aaron/mimotion/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/27Aaron/mimotion/compare/v3.0.3...v4.0.0
